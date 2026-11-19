@@ -2,10 +2,16 @@
 # Cross-build everything for the LinHT into out/q3 (= /root/q3 on the device). Run ./fetch.sh first.
 set -e
 cd "$(dirname "$0")"
-for p in ioq3:patches/ioq3-linht.patch mesa:patches/mesa-llvmpipe-neon-rast.patch; do
-	d=${p%%:*}; f=$PWD/${p#*:}
-	git -C $d apply --reverse --check "$f" 2>/dev/null || git -C $d apply "$f"	# apply once
-done
+PATCHES="ioq3:patches/ioq3-linht.patch mesa:patches/mesa-llvmpipe-neon-rast.patch"
+unpatch() {	# leave the submodules clean, also on failure
+	for p in $PATCHES; do
+		git -C ${p%%:*} apply --reverse --check "$PWD/${p#*:}" 2>/dev/null && git -C ${p%%:*} apply --reverse "$PWD/${p#*:}"
+	done
+	return 0
+}
+trap unpatch EXIT
+unpatch
+for p in $PATCHES; do git -C ${p%%:*} apply "$PWD/${p#*:}"; done
 docker build -q -t linht-quake-build build >/dev/null
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/w" -w /w linht-quake-build sh -ec '
 O=/w/out/q3; B=/w/out/build
