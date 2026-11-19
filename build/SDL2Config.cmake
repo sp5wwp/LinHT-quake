@@ -1,0 +1,5 @@
+# SDL2 headers from ioq3, library from the Ubuntu arm64 package (same ABI as the LinHT's SDL 2.30)
+set(SDL2_FOUND TRUE)
+set(SDL2_INCLUDE_DIRS /w/ioq3/code/thirdparty/SDL2-2.32.8/include)
+set(SDL2_LIBRARIES /w/cache/sysroot/usr/lib/aarch64-linux-gnu/libSDL2-2.0.so.0)
+set(SDL2_CFLAGS_OTHER -D_REENTRANT)

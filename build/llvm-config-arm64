@@ -1,0 +1,33 @@
+#!/bin/sh
+# Stand-in for the arm64 llvm-config (can't run on x86): answers meson's queries
+# for Ubuntu 24.04's LLVM 20.1.2 arm64 package unpacked in the sysroot.
+S=/w/cache/sysroot
+P=$S/usr/lib/llvm-20
+out=""
+for a in "$@"; do
+  case "$a" in
+    --version) out="$out 20.1.2";;
+    --prefix) out="$out $P";;
+    --bindir) out="$out $P/bin";;
+    --libdir) out="$out $P/lib";;
+    --includedir) out="$out $P/include";;
+    --cppflags) out="$out -I$P/include -D_GNU_SOURCE -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS";;
+    --cflags) out="$out -I$P/include -D_GNU_SOURCE -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS";;
+    --cxxflags) out="$out -I$P/include -std=c++17 -fno-exceptions -funwind-tables -D_GNU_SOURCE -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS";;
+    --ldflags) out="$out -L$P/lib";;
+    --libs) out="$out -lLLVM-20";;
+    --libfiles) out="$out $P/lib/libLLVM-20.so";;
+    --system-libs) out="$out";;
+    --shared-mode) out="$out shared";;
+    --link-shared|--link-static) ;;
+    --has-rtti) out="$out YES";;
+    --build-mode) out="$out RelWithDebInfo";;
+    --assertion-mode) out="$out OFF";;
+    --targets-built) out="$out AArch64 AMDGPU ARM X86";;
+    --host-target) out="$out aarch64-unknown-linux-gnu";;
+    --components) out="$out all all-targets analysis asmparser asmprinter binaryformat bitreader bitstreamreader bitwriter cfguard codegen codegentypes core coroutines coverage debuginfocodeview debuginfodwarf debuginfomsf debuginfopdb demangle dwarflinker engine executionengine extensions frontendopenmp globalisel instcombine instrumentation interpreter ipo irprinter irreader jitlink libdriver lineeditor linker lto mc mca mcdisassembler mcjit mcparser mirparser native nativecodegen objcarcopts object objectyaml option orcjit orcshared orctargetprocess passes profiledata remarks runtimedyld scalaropts selectiondag support symbolize tablegen target targetparser textapi transformutils vectorize windowsdriver windowsmanifest aarch64 aarch64asmparser aarch64codegen aarch64desc aarch64disassembler aarch64info aarch64utils amdgpu amdgpuasmparser amdgpucodegen amdgpudesc amdgpudisassembler amdgpuinfo amdgpuutils arm armasmparser armcodegen armdesc armdisassembler arminfo armutils x86 x86asmparser x86codegen x86desc x86disassembler x86info";;
+    -*) ;;
+    *) ;;   # component names after --libs etc.
+  esac
+done
+echo $out

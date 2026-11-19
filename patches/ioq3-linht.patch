@@ -1,0 +1,1596 @@
+diff --git a/code/renderergl1/tr_backend.c b/code/renderergl1/tr_backend.c
+index ed06d14..0ab60b7 100644
+--- a/code/renderergl1/tr_backend.c
++++ b/code/renderergl1/tr_backend.c
+@@ -1051,6 +1051,7 @@ RB_SwapBuffers
+ 
+ =============
+ */
++void R_PixFrameEnd( void );
+ const void	*RB_SwapBuffers( const void *data ) {
+ 	const swapBuffersCommand_t	*cmd;
+ 
+@@ -1085,6 +1086,8 @@ const void	*RB_SwapBuffers( const void *data ) {
+ 	}
+ 
+ 
++	R_PixFrameEnd();	// LinHT pixStats
++
+ 	if ( !glState.finishCalled ) {
+ 		qglFinish();
+ 	}
+diff --git a/code/renderergl1/tr_init.c b/code/renderergl1/tr_init.c
+index b2bc990..87e8588 100644
+--- a/code/renderergl1/tr_init.c
++++ b/code/renderergl1/tr_init.c
+@@ -67,6 +67,10 @@ cvar_t	*r_greyscale;
+ 
+ cvar_t	*r_ignorehwgamma;
+ cvar_t	*r_measureOverdraw;
++cvar_t	*r_ftbSort;
++cvar_t	*r_pixStats;
++cvar_t	*r_skyLast;
++cvar_t	*r_collapse;
+ 
+ cvar_t	*r_inGameVideo;
+ cvar_t	*r_fastsky;
+@@ -1120,7 +1124,11 @@ void R_Register( void )
+ 
+ 	r_skipBackEnd = ri.Cvar_Get ("r_skipBackEnd", "0", CVAR_CHEAT);
+ 
+-	r_measureOverdraw = ri.Cvar_Get( "r_measureOverdraw", "0", CVAR_CHEAT );
++	r_ftbSort = ri.Cvar_Get( "r_ftbSort", "0", CVAR_ARCHIVE );	// LinHT
++	r_pixStats = ri.Cvar_Get( "r_pixStats", "0", 0 );	// LinHT: per-shader shaded pixel report every N frames
++	r_skyLast = ri.Cvar_Get( "r_skyLast", "1", CVAR_ARCHIVE | CVAR_LATCH );	// LinHT: sky after opaque world
++	r_collapse = ri.Cvar_Get( "r_collapse", "0", CVAR_ARCHIVE );	// LinHT: opaque multi-stage shaders in one GLSL pass
++	r_measureOverdraw = ri.Cvar_Get( "r_measureOverdraw", "0", 0 );	// LinHT: diagnostic, allowed during demos
+ 	r_lodscale = ri.Cvar_Get( "r_lodscale", "5", CVAR_CHEAT );
+ 	r_norefresh = ri.Cvar_Get ("r_norefresh", "0", CVAR_CHEAT);
+ 	r_drawentities = ri.Cvar_Get ("r_drawentities", "1", CVAR_CHEAT );
+@@ -1128,7 +1136,7 @@ void R_Register( void )
+ 	r_nocull = ri.Cvar_Get ("r_nocull", "0", CVAR_CHEAT);
+ 	r_novis = ri.Cvar_Get ("r_novis", "0", CVAR_CHEAT);
+ 	r_showcluster = ri.Cvar_Get ("r_showcluster", "0", CVAR_CHEAT);
+-	r_speeds = ri.Cvar_Get ("r_speeds", "0", CVAR_CHEAT);
++	r_speeds = ri.Cvar_Get ("r_speeds", "0", 0);	// LinHT: diagnostic, allowed during demos
+ 	r_verbose = ri.Cvar_Get( "r_verbose", "0", CVAR_CHEAT );
+ 	r_logFile = ri.Cvar_Get( "r_logFile", "0", CVAR_CHEAT );
+ 	r_debugSurface = ri.Cvar_Get ("r_debugSurface", "0", CVAR_CHEAT);
+@@ -1266,6 +1274,7 @@ void R_Init( void ) {
+ RE_Shutdown
+ ===============
+ */
++void R_CollapseReset( void );
+ void RE_Shutdown( qboolean destroyWindow ) {	
+ 
+ 	ri.Printf( PRINT_ALL, "RE_Shutdown( %i )\n", destroyWindow );
+@@ -1290,6 +1299,7 @@ void RE_Shutdown( qboolean destroyWindow ) {
+ 
+ 	// shut down platform specific OpenGL stuff
+ 	if ( destroyWindow ) {
++		R_CollapseReset();	// LinHT: GLSL programs die with the context
+ 		GLimp_Shutdown();
+ 
+ 		Com_Memset( &glConfig, 0, sizeof( glConfig ) );
+diff --git a/code/renderergl1/tr_local.h b/code/renderergl1/tr_local.h
+index 678f7b4..1454fa1 100644
+--- a/code/renderergl1/tr_local.h
++++ b/code/renderergl1/tr_local.h
+@@ -998,6 +998,10 @@ extern cvar_t	*r_zproj;				// z distance of projection plane
+ extern cvar_t	*r_stereoSeparation;			// separation of cameras for stereo rendering
+ 
+ extern cvar_t	*r_measureOverdraw;		// enables stencil buffer overdraw measurement
++extern cvar_t	*r_ftbSort;			// LinHT: front-to-back opaque sort
++extern cvar_t	*r_pixStats;		// LinHT
++extern cvar_t	*r_skyLast;		// LinHT: sky after opaque world
++extern cvar_t	*r_collapse;		// LinHT: one-pass opaque multi-stage shaders
+ 
+ extern cvar_t	*r_lodbias;				// push/pull LOD transitions
+ extern cvar_t	*r_lodscale;
+diff --git a/code/renderergl1/tr_main.c b/code/renderergl1/tr_main.c
+index 9fd2302..7b640eb 100644
+--- a/code/renderergl1/tr_main.c
++++ b/code/renderergl1/tr_main.c
+@@ -1130,6 +1130,125 @@ void R_DecomposeSort( unsigned sort, int *entityNum, shader_t **shader,
+ R_SortDrawSurfs
+ =================
+ */
++/*
++LinHT: r_ftbSort 1 re-sorts the opaque range of the draw list nearest-first
++(after the normal shader sort). With a software rasterizer (llvmpipe) the early
++depth test then rejects hidden fragments before they are textured. Purely an
++ordering change: opaque surfaces are depth-tested, so the image is identical.
++Costs some shader batching on the CPU side.
++r_ftbSort 2 keeps every batch (run of identical sort keys = same shader,
++entity, fog, dlight) intact and orders the batches by their nearest surface:
++no extra draw calls, coarser front-to-back.
++*/
++typedef struct { float depth; drawSurf_t ds; } ftbSurf_t;
++static ftbSurf_t ftbTmp[MAX_DRAWSURFS];
++
++static int R_FtbCompare( const void *a, const void *b )
++{
++	float da = ( (const ftbSurf_t *)a )->depth, db = ( (const ftbSurf_t *)b )->depth;
++	return da < db ? -1 : da > db ? 1 : 0;
++}
++
++static float R_FtbDepth( const drawSurf_t *ds, int entityNum )
++{
++	const float *p = NULL;
++	vec3_t c;
++	surfaceType_t t = *ds->surface;
++
++	if ( entityNum != REFENTITYNUM_WORLD ) {
++		p = tr.refdef.entities[entityNum].e.origin;
++	} else if ( t == SF_FACE ) {
++		p = ( (srfSurfaceFace_t *)ds->surface )->points[0];
++	} else if ( t == SF_GRID ) {
++		const srfGridMesh_t *g = (const srfGridMesh_t *)ds->surface;
++		VectorAdd( g->meshBounds[0], g->meshBounds[1], c );
++		VectorScale( c, 0.5f, c );
++		p = c;
++	} else if ( t == SF_TRIANGLES ) {
++		const srfTriangles_t *tri = (const srfTriangles_t *)ds->surface;
++		VectorAdd( tri->bounds[0], tri->bounds[1], c );
++		VectorScale( c, 0.5f, c );
++		p = c;
++	}
++	if ( !p )
++		return 1e30f;	// unknown kind: keep it at the back of the opaque range
++	VectorSubtract( p, tr.viewParms.or.origin, c );
++	return DotProduct( c, tr.viewParms.or.axis[0] );
++}
++
++typedef struct { float depth; int first, count; } ftbBatch_t;
++static ftbBatch_t ftbBatch[MAX_DRAWSURFS];
++static drawSurf_t ftbCopy[MAX_DRAWSURFS];
++
++static int R_FtbBatchCompare( const void *a, const void *b )
++{
++	float da = ( (const ftbBatch_t *)a )->depth, db = ( (const ftbBatch_t *)b )->depth;
++	return da < db ? -1 : da > db ? 1 : 0;
++}
++
++static void R_FrontToBackOpaque( drawSurf_t *drawSurfs, int numDrawSurfs );
++
++static void R_FrontToBackBatches( drawSurf_t *drawSurfs, int first, int n )
++{
++	shader_t *shader;
++	int fogNum, entityNum, dlighted, i, nb = 0, o;
++	float d;
++
++	for ( i = 0; i < n; i++ ) {
++		drawSurf_t *ds = &drawSurfs[first + i];
++		R_DecomposeSort( ds->sort, &entityNum, &shader, &fogNum, &dlighted );
++		d = R_FtbDepth( ds, entityNum );
++		if ( nb && ds->sort == drawSurfs[first + i - 1].sort ) {
++			ftbBatch_t *b = &ftbBatch[nb - 1];
++			b->count++;
++			if ( d < b->depth ) b->depth = d;
++		} else {
++			ftbBatch[nb].first = first + i;
++			ftbBatch[nb].count = 1;
++			ftbBatch[nb].depth = d;
++			nb++;
++		}
++	}
++	qsort( ftbBatch, nb, sizeof( ftbBatch[0] ), R_FtbBatchCompare );
++	memcpy( ftbCopy, drawSurfs + first, n * sizeof( drawSurf_t ) );
++	for ( i = 0, o = first; i < nb; i++ ) {
++		memcpy( drawSurfs + o, ftbCopy + ( ftbBatch[i].first - first ), ftbBatch[i].count * sizeof( drawSurf_t ) );
++		o += ftbBatch[i].count;
++	}
++}
++
++static void R_FrontToBackOpaque( drawSurf_t *drawSurfs, int numDrawSurfs )
++{
++	shader_t *shader;
++	int fogNum, entityNum, dlighted, i, first = -1, last = -1, n;
++
++	for ( i = 0; i < numDrawSurfs; i++ ) {
++		R_DecomposeSort( drawSurfs[i].sort, &entityNum, &shader, &fogNum, &dlighted );
++		if ( shader->sort == SS_OPAQUE ) {
++			if ( first < 0 ) first = i;
++			last = i;
++		} else if ( shader->sort > SS_OPAQUE )
++			break;
++	}
++	if ( first < 0 || last - first < 1 )
++		return;
++
++	n = last - first + 1;
++	if ( r_ftbSort->integer == 2 ) {
++		R_FrontToBackBatches( drawSurfs, first, n );
++		return;
++	}
++	for ( i = 0; i < n; i++ ) {
++		drawSurf_t *ds = &drawSurfs[first + i];
++		R_DecomposeSort( ds->sort, &entityNum, &shader, &fogNum, &dlighted );
++		ftbTmp[i].ds = *ds;
++		ftbTmp[i].depth = R_FtbDepth( ds, entityNum );
++	}
++	qsort( ftbTmp, n, sizeof( ftbTmp[0] ), R_FtbCompare );
++	for ( i = 0; i < n; i++ )
++		drawSurfs[first + i] = ftbTmp[i].ds;
++}
++
+ void R_SortDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs ) {
+ 	shader_t		*shader;
+ 	int				fogNum;
+@@ -1147,6 +1266,9 @@ void R_SortDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs ) {
+ 	// sort the drawsurfs by sort type, then orientation, then shader
+ 	R_RadixSort( drawSurfs, numDrawSurfs );
+ 
++	if ( r_ftbSort->integer )
++		R_FrontToBackOpaque( drawSurfs, numDrawSurfs );
++
+ 	// check for any pass through drawing, which
+ 	// may cause another view to be rendered first
+ 	for ( i = 0 ; i < numDrawSurfs ; i++ ) {
+diff --git a/code/renderergl1/tr_shade.c b/code/renderergl1/tr_shade.c
+index 9d1fdc8..8408709 100644
+--- a/code/renderergl1/tr_shade.c
++++ b/code/renderergl1/tr_shade.c
+@@ -151,6 +151,158 @@ static void R_DrawStripElements( int numIndexes, const glIndex_t *indexes, void
+ 
+ 
+ 
++
++/*
++LinHT: r_pixStats N. Diagnostic: every draw is wrapped in a GL_SAMPLES_PASSED
++occlusion query (fragments that pass the depth test = fragments the rasterizer
++actually shades). Results are accumulated per (shader, stage kind) and a ranked
++report is printed every N frames. Slow while enabled; measurement only.
++*/
++#define PIX_MAXQ	16384
++#define PIX_KINDS	12	// 0..7 = shader stage, 8 = dlight, 9 = fog, 10 = skybox, 11 = other
++#define PIX_DLIGHT	8
++#define PIX_FOG		9
++#define PIX_SKYBOX	10
++#define PIX_OTHER	11
++#define GL_SAMPLES_PASSED_LINHT	0x8914
++#define GL_QUERY_RESULT_LINHT	0x8866
++
++void *GLimp_GetProcAddress( const char *name );
++
++int r_pixKind = PIX_OTHER;
++static struct { int shader; byte kind; byte is2D; } pixQ[PIX_MAXQ];
++static GLuint pixIds[PIX_MAXQ];
++static int pixNumQ, pixActive = -1, pixFrames;
++static qboolean pixInit;
++static uint64_t pixSum[MAX_SHADERS][PIX_KINDS];
++static unsigned pixDraws[MAX_SHADERS][PIX_KINDS];
++static uint64_t pix2D;
++static void (APIENTRYP px_GenQueries)( GLsizei, GLuint * );
++static void (APIENTRYP px_BeginQuery)( GLenum, GLuint );
++static void (APIENTRYP px_EndQuery)( GLenum );
++static void (APIENTRYP px_GetQueryObjectuiv)( GLuint, GLenum, GLuint * );
++
++static void R_PixBegin( void )
++{
++	if ( !r_pixStats->integer || pixNumQ >= PIX_MAXQ || !tess.shader )
++		return;
++	if ( !pixInit ) {
++		px_GenQueries = GLimp_GetProcAddress( "glGenQueries" );
++		px_BeginQuery = GLimp_GetProcAddress( "glBeginQuery" );
++		px_EndQuery = GLimp_GetProcAddress( "glEndQuery" );
++		px_GetQueryObjectuiv = GLimp_GetProcAddress( "glGetQueryObjectuiv" );
++		if ( !px_GenQueries || !px_BeginQuery || !px_EndQuery || !px_GetQueryObjectuiv ) {
++			ri.Printf( PRINT_WARNING, "r_pixStats: no occlusion queries\n" );
++			ri.Cvar_Set( "r_pixStats", "0" );
++			return;
++		}
++		px_GenQueries( PIX_MAXQ, pixIds );
++		pixInit = qtrue;
++	}
++	pixQ[pixNumQ].shader = tess.shader->index;
++	pixQ[pixNumQ].kind = (byte)( r_pixKind < 0 || r_pixKind >= PIX_KINDS ? PIX_OTHER : r_pixKind );
++	pixQ[pixNumQ].is2D = backEnd.projection2D ? 1 : 0;
++	px_BeginQuery( GL_SAMPLES_PASSED_LINHT, pixIds[pixNumQ] );
++	pixActive = pixNumQ++;
++}
++
++static void R_PixEnd( void )
++{
++	if ( pixActive < 0 )
++		return;
++	px_EndQuery( GL_SAMPLES_PASSED_LINHT );
++	pixActive = -1;
++}
++
++typedef struct { uint64_t pix; int shader, kind; } pixRow_t;
++static int R_PixRowCmp( const void *a, const void *b )
++{
++	uint64_t x = ( (const pixRow_t *)a )->pix, y = ( (const pixRow_t *)b )->pix;
++	return x < y ? 1 : x > y ? -1 : 0;
++}
++
++static const char *R_PixBlend( unsigned bits )
++{
++	static char buf[64];
++	static const char *src[] = { "-", "0", "1", "dc", "1-dc", "sa", "1-sa", "da", "1-da", "sat" };
++	static const char *dst[] = { "-", "0", "1", "sc", "1-sc", "sa", "1-sa", "da", "1-da" };
++	unsigned s = bits & GLS_SRCBLEND_BITS, d = ( bits & GLS_DSTBLEND_BITS ) >> 4;
++	if ( !s && !d )
++		Com_sprintf( buf, sizeof( buf ), "opaque%s", ( bits & GLS_ATEST_BITS ) ? "+atest" : "" );
++	else
++		Com_sprintf( buf, sizeof( buf ), "%s,%s%s", s < 10 ? src[s] : "?", d < 9 ? dst[d] : "?",
++			( bits & GLS_DEPTHMASK_TRUE ) ? " zw" : "" );
++	return buf;
++}
++
++// called once per frame, after the last draw (RB_SwapBuffers)
++void R_PixFrameEnd( void )
++{
++	static pixRow_t rows[4096];
++	int i, k, nr = 0;
++	uint64_t total = 0, byKind[PIX_KINDS] = { 0 }, bySort[4] = { 0 };	// sky, opaque, blended, 2D
++	double px = (double)glConfig.vidWidth * glConfig.vidHeight;
++	static const char *kindName[PIX_KINDS] = { "stage0", "stage1", "stage2", "stage3", "stage4", "stage5",
++		"stage6", "stage7", "dlight", "fog", "skybox", "other" };
++
++	if ( !pixInit || !r_pixStats->integer )
++		return;
++	R_PixEnd();
++	for ( i = 0; i < pixNumQ; i++ ) {
++		GLuint v = 0;
++		px_GetQueryObjectuiv( pixIds[i], GL_QUERY_RESULT_LINHT, &v );
++		if ( pixQ[i].is2D ) { pix2D += v; continue; }
++		pixSum[pixQ[i].shader][pixQ[i].kind] += v;
++		pixDraws[pixQ[i].shader][pixQ[i].kind]++;
++	}
++	pixNumQ = 0;
++	if ( ++pixFrames < r_pixStats->integer )
++		return;
++
++	for ( i = 0; i < tr.numShaders; i++ ) {
++		shader_t *sh = tr.shaders[i];
++		for ( k = 0; k < PIX_KINDS; k++ ) {
++			uint64_t v = pixSum[i][k];
++			if ( !v ) continue;
++			total += v;
++			byKind[k] += v;
++			if ( sh->isSky || k == PIX_SKYBOX ) bySort[0] += v;
++			else if ( sh->sort <= SS_OPAQUE && k != PIX_DLIGHT && k != PIX_FOG ) bySort[1] += v;
++			else bySort[2] += v;
++			if ( nr < 4096 ) { rows[nr].pix = v; rows[nr].shader = i; rows[nr].kind = k; nr++; }
++		}
++	}
++	bySort[3] = pix2D;
++	qsort( rows, nr, sizeof( rows[0] ), R_PixRowCmp );
++
++	ri.Printf( PRINT_ALL, "pixStats: %d frames, shaded layers/pixel: 3D %.2f + 2D %.2f\n", pixFrames,
++		total / px / pixFrames, pix2D / px / pixFrames );
++	ri.Printf( PRINT_ALL, "pixStats: by class  sky %.2f  opaque %.2f  blended/dlight/fog %.2f  2D %.2f\n",
++		bySort[0] / px / pixFrames, bySort[1] / px / pixFrames, bySort[2] / px / pixFrames, bySort[3] / px / pixFrames );
++	ri.Printf( PRINT_ALL, "pixStats: by kind  " );
++	for ( k = 0; k < PIX_KINDS; k++ )
++		if ( byKind[k] ) ri.Printf( PRINT_ALL, "%s %.2f  ", kindName[k], byKind[k] / px / pixFrames );
++	ri.Printf( PRINT_ALL, "\n" );
++	for ( i = 0; i < nr && i < 30; i++ ) {
++		shader_t *sh = tr.shaders[rows[i].shader];
++		const char *blend = "";
++		if ( rows[i].kind < 8 && sh->stages[rows[i].kind] )
++			blend = R_PixBlend( sh->stages[rows[i].kind]->stateBits );
++		ri.Printf( PRINT_ALL, "pixStats: %5.1f%% %5.3f l/px  %-44s %-7s sort %4.1f stages %d %s%s draws/f %u\n",
++			100.0 * rows[i].pix / total, rows[i].pix / px / pixFrames, sh->name, kindName[rows[i].kind],
++			sh->sort, sh->numUnfoggedPasses, blend,
++			( rows[i].kind < 8 && sh->stages[rows[i].kind] && sh->stages[rows[i].kind]->bundle[1].image[0] ) ? " +mtex" : "",
++			pixDraws[rows[i].shader][rows[i].kind] / pixFrames );
++	}
++	memset( pixSum, 0, sizeof( pixSum ) );
++	memset( pixDraws, 0, sizeof( pixDraws ) );
++	pix2D = 0;
++	pixFrames = 0;
++}
++
++void R_PixSkyBegin( void ) { int k = r_pixKind; r_pixKind = PIX_SKYBOX; R_PixBegin(); r_pixKind = k; }
++void R_PixSkyEnd( void ) { R_PixEnd(); }
++
+ /*
+ ==================
+ R_DrawElements
+@@ -160,7 +312,18 @@ instead of using the single glDrawElements call that may be inefficient
+ without compiled vertex arrays.
+ ==================
+ */
++static void R_DrawElements2( int numIndexes, const glIndex_t *indexes );
++void GLimp_UvcPoll( void );
+ void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
++	static unsigned drawCount;
++	R_PixBegin();
++	R_DrawElements2( numIndexes, indexes );
++	R_PixEnd();
++	if ( !( ++drawCount & 15 ) )	// LinHT: publish the previous frame as soon as it is done
++		GLimp_UvcPoll();
++}
++
++static void R_DrawElements2( int numIndexes, const glIndex_t *indexes ) {
+ 	int		primitives;
+ 
+ 	primitives = r_primitives->integer;
+@@ -557,6 +720,7 @@ static void ProjectDlightTexture_scalar( void ) {
+ }
+ 
+ static void ProjectDlightTexture( void ) {
++	r_pixKind = PIX_DLIGHT;	// LinHT pixStats
+ #if idppc_altivec
+ 	if (com_altivec->integer) {
+ 		// must be in a separate translation unit or G3 systems will crash.
+@@ -576,6 +740,7 @@ Blends a fog texture on top of everything else
+ ===================
+ */
+ static void RB_FogPass( void ) {
++	r_pixKind = PIX_FOG;	// LinHT pixStats
+ 	fog_t		*fog;
+ 	int			i;
+ 
+@@ -922,6 +1087,350 @@ static void ComputeTexCoords( shaderStage_t *pStage ) {
+ 	}
+ }
+ 
++
++/*
++=============================================================================
++LinHT: r_collapse 1 - draw opaque multi-stage shaders in ONE pass.
++
++Quake 3 draws every shader stage as its own pass (only texture x lightmap is
++merged by multitexture). On a software rasterizer each extra pass costs a full
++triangle setup + raster + depth test + framebuffer read/blend/write. Here an
++eligible shader (stage 0 opaque, 2..4 passes) is drawn once with a GLSL program
++that replays the stages in order on a register copy of the framebuffer value:
++per stage texture(s) x vertex color, alpha test (skips the stage, or discards
++for stage 0), fixed-function blend equation, clamp, and rounding to 8 bits
++exactly like the real RGBA8 framebuffer between passes. Colors/texcoords per
++stage are still generated on the CPU by ComputeColors/ComputeTexCoords.
++Fog and dynamic light passes are unchanged (drawn after, as before).
++=============================================================================
++*/
++#define CL_MAX_STAGES	4
++#define CL_MAX_PROGS	96
++
++static GLuint (APIENTRYP cl_CreateShader)( GLenum );
++static void (APIENTRYP cl_ShaderSource)( GLuint, GLsizei, const char **, const GLint * );
++static void (APIENTRYP cl_CompileShader)( GLuint );
++static void (APIENTRYP cl_GetShaderiv)( GLuint, GLenum, GLint * );
++static void (APIENTRYP cl_GetShaderInfoLog)( GLuint, GLsizei, GLsizei *, char * );
++static GLuint (APIENTRYP cl_CreateProgram)( void );
++static void (APIENTRYP cl_AttachShader)( GLuint, GLuint );
++static void (APIENTRYP cl_BindAttribLocation)( GLuint, GLuint, const char * );
++static void (APIENTRYP cl_LinkProgram)( GLuint );
++static void (APIENTRYP cl_GetProgramiv)( GLuint, GLenum, GLint * );
++static void (APIENTRYP cl_GetProgramInfoLog)( GLuint, GLsizei, GLsizei *, char * );
++static void (APIENTRYP cl_UseProgram)( GLuint );
++static GLint (APIENTRYP cl_GetUniformLocation)( GLuint, const char * );
++static void (APIENTRYP cl_Uniform1i)( GLint, GLint );
++static void (APIENTRYP cl_EnableVertexAttribArray)( GLuint );
++static void (APIENTRYP cl_DisableVertexAttribArray)( GLuint );
++static void (APIENTRYP cl_VertexAttribPointer)( GLuint, GLint, GLenum, GLboolean, GLsizei, const void * );
++static int clFuncs;	// 0 = not loaded, 1 = ok, -1 = unavailable
++
++typedef struct {
++	unsigned key[CL_MAX_STAGES];	// per stage: stateBits blend/atest + mtex env
++	int numStages;
++	GLuint prog;
++	qboolean bad;
++} clProg_t;
++static clProg_t clProgs[CL_MAX_PROGS];
++static int clNumProgs;
++
++static color4ub_t clColors[CL_MAX_STAGES][SHADER_MAX_VERTEXES];
++static vec2_t clTc[CL_MAX_STAGES][2][SHADER_MAX_VERTEXES];
++
++void R_CollapseReset( void )	// GL context gone (vid_restart / shutdown)
++{
++	clNumProgs = 0;
++	clFuncs = 0;
++}
++
++static qboolean R_CollapseLoad( void )
++{
++	if ( clFuncs )
++		return clFuncs > 0;
++	clFuncs = -1;
++#define CLF(v, n) v = GLimp_GetProcAddress( n ); if ( !v ) { ri.Printf( PRINT_WARNING, "r_collapse: missing %s\n", n ); return qfalse; }
++	CLF( cl_CreateShader, "glCreateShader" )
++	CLF( cl_ShaderSource, "glShaderSource" )
++	CLF( cl_CompileShader, "glCompileShader" )
++	CLF( cl_GetShaderiv, "glGetShaderiv" )
++	CLF( cl_GetShaderInfoLog, "glGetShaderInfoLog" )
++	CLF( cl_CreateProgram, "glCreateProgram" )
++	CLF( cl_AttachShader, "glAttachShader" )
++	CLF( cl_BindAttribLocation, "glBindAttribLocation" )
++	CLF( cl_LinkProgram, "glLinkProgram" )
++	CLF( cl_GetProgramiv, "glGetProgramiv" )
++	CLF( cl_GetProgramInfoLog, "glGetProgramInfoLog" )
++	CLF( cl_UseProgram, "glUseProgram" )
++	CLF( cl_GetUniformLocation, "glGetUniformLocation" )
++	CLF( cl_Uniform1i, "glUniform1i" )
++	CLF( cl_EnableVertexAttribArray, "glEnableVertexAttribArray" )
++	CLF( cl_DisableVertexAttribArray, "glDisableVertexAttribArray" )
++	CLF( cl_VertexAttribPointer, "glVertexAttribPointer" )
++#undef CLF
++	if ( !qglActiveTextureARB )
++		return qfalse;
++	clFuncs = 1;
++	return qtrue;
++}
++
++static const char *R_ClSrcFactor( unsigned b )
++{
++	switch ( b & GLS_SRCBLEND_BITS ) {
++	case GLS_SRCBLEND_ZERO: return "vec4(0.0)";
++	case GLS_SRCBLEND_ONE: return "vec4(1.0)";
++	case GLS_SRCBLEND_DST_COLOR: return "d";
++	case GLS_SRCBLEND_ONE_MINUS_DST_COLOR: return "(1.0-d)";
++	case GLS_SRCBLEND_SRC_ALPHA: return "vec4(c.a)";
++	case GLS_SRCBLEND_ONE_MINUS_SRC_ALPHA: return "vec4(1.0-c.a)";
++	case GLS_SRCBLEND_DST_ALPHA: return "vec4(d.a)";
++	case GLS_SRCBLEND_ONE_MINUS_DST_ALPHA: return "vec4(1.0-d.a)";
++	case GLS_SRCBLEND_ALPHA_SATURATE: return "vec4(vec3(min(c.a,1.0-d.a)),1.0)";
++	default: return "vec4(1.0)";	// no blend bits: GL default src factor ONE
++	}
++}
++
++static const char *R_ClDstFactor( unsigned b )
++{
++	switch ( b & GLS_DSTBLEND_BITS ) {
++	case GLS_DSTBLEND_ZERO: return "vec4(0.0)";
++	case GLS_DSTBLEND_ONE: return "vec4(1.0)";
++	case GLS_DSTBLEND_SRC_COLOR: return "c";
++	case GLS_DSTBLEND_ONE_MINUS_SRC_COLOR: return "(1.0-c)";
++	case GLS_DSTBLEND_SRC_ALPHA: return "vec4(c.a)";
++	case GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA: return "vec4(1.0-c.a)";
++	case GLS_DSTBLEND_DST_ALPHA: return "vec4(d.a)";
++	case GLS_DSTBLEND_ONE_MINUS_DST_ALPHA: return "vec4(1.0-d.a)";
++	default: return "vec4(0.0)";	// no blend bits: GL default dst factor ZERO
++	}
++}
++
++static GLuint R_ClCompile( GLenum type, const char *src )
++{
++	GLuint sh = cl_CreateShader( type );
++	GLint ok = 0;
++	cl_ShaderSource( sh, 1, &src, NULL );
++	cl_CompileShader( sh );
++	cl_GetShaderiv( sh, 0x8B81 /* GL_COMPILE_STATUS */, &ok );
++	if ( !ok ) {
++		char log[1024];
++		cl_GetShaderInfoLog( sh, sizeof( log ), NULL, log );
++		ri.Printf( PRINT_WARNING, "r_collapse: shader compile failed: %s\n", log );
++		return 0;
++	}
++	return sh;
++}
++
++static GLuint R_ClBuildProgram( const clProg_t *cp )
++{
++	static char vs[4096], fs[16384];
++	char *o;
++	int i, n = cp->numStages;
++	GLuint prog, v, f;
++	GLint ok = 0;
++
++	o = vs;
++	o += sprintf( o, "#version 120\n" );
++	for ( i = 0; i < n; i++ )
++		o += sprintf( o, "attribute vec4 a_col%d; attribute vec4 a_tc%d; varying vec4 v_col%d; varying vec4 v_tc%d;\n", i, i, i, i );
++	o += sprintf( o, "void main() {\n gl_Position = ftransform();\n gl_ClipVertex = gl_ModelViewMatrix * gl_Vertex;\n" );
++	for ( i = 0; i < n; i++ )
++		o += sprintf( o, " v_col%d = a_col%d; v_tc%d = a_tc%d;\n", i, i, i, i );
++	o += sprintf( o, "}\n" );
++
++	o = fs;
++	o += sprintf( o, "#version 120\n" );
++	for ( i = 0; i < n; i++ )
++		o += sprintf( o, "uniform sampler2D u_t%da; uniform sampler2D u_t%db; varying vec4 v_col%d; varying vec4 v_tc%d;\n", i, i, i, i );
++	// framebuffer emulation: clamp + round to 8 bits
++	o += sprintf( o, "vec4 fb(vec4 x) { return floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 255.0; }\n" );
++	o += sprintf( o, "void main() {\n vec4 d = vec4(0.0); vec4 c;\n" );
++	for ( i = 0; i < n; i++ ) {
++		unsigned key = cp->key[i];
++		unsigned env = key >> 24 & 0x3;	// 0 none, 1 modulate, 2 add, 3 decal
++		unsigned atest = key & GLS_ATEST_BITS;
++		o += sprintf( o, " c = clamp(v_col%d * texture2D(u_t%da, v_tc%d.xy), 0.0, 1.0);\n", i, i, i );
++		if ( env ) {
++			o += sprintf( o, " { vec4 t = texture2D(u_t%db, v_tc%d.zw);\n", i, i );
++			if ( env == 1 ) o += sprintf( o, "   c = c * t;\n" );
++			else if ( env == 2 ) o += sprintf( o, "   c = vec4(clamp(c.rgb + t.rgb, 0.0, 1.0), c.a * t.a);\n" );
++			else o += sprintf( o, "   c = vec4(mix(c.rgb, t.rgb, t.a), c.a);\n" );
++			o += sprintf( o, " }\n" );
++		}
++		if ( atest ) {
++			const char *cond = atest == GLS_ATEST_GT_0 ? "c.a > 0.0" : atest == GLS_ATEST_LT_80 ? "c.a < 0.5" : "c.a >= 0.5";
++			if ( i == 0 )
++				o += sprintf( o, " if (!(%s)) discard;\n", cond );
++			else
++				o += sprintf( o, " if (%s)\n", cond );
++		}
++		if ( i == 0 )
++			o += sprintf( o, " d = fb(c);\n" );
++		else
++			o += sprintf( o, " d = fb(c * %s + d * %s);\n", R_ClSrcFactor( key ), R_ClDstFactor( key ) );
++	}
++	o += sprintf( o, " gl_FragColor = d;\n}\n" );
++
++	v = R_ClCompile( 0x8B31 /* GL_VERTEX_SHADER */, vs );
++	f = R_ClCompile( 0x8B30 /* GL_FRAGMENT_SHADER */, fs );
++	if ( !v || !f )
++		return 0;
++	prog = cl_CreateProgram();
++	cl_AttachShader( prog, v );
++	cl_AttachShader( prog, f );
++	for ( i = 0; i < n; i++ ) {
++		cl_BindAttribLocation( prog, 1 + 2 * i, va( "a_col%d", i ) );
++		cl_BindAttribLocation( prog, 2 + 2 * i, va( "a_tc%d", i ) );
++	}
++	cl_LinkProgram( prog );
++	cl_GetProgramiv( prog, 0x8B82 /* GL_LINK_STATUS */, &ok );
++	if ( !ok ) {
++		char log[1024];
++		cl_GetProgramInfoLog( prog, sizeof( log ), NULL, log );
++		ri.Printf( PRINT_WARNING, "r_collapse: link failed: %s\n", log );
++		return 0;
++	}
++	cl_UseProgram( prog );
++	for ( i = 0; i < n; i++ ) {
++		cl_Uniform1i( cl_GetUniformLocation( prog, va( "u_t%da", i ) ), 2 * i );
++		cl_Uniform1i( cl_GetUniformLocation( prog, va( "u_t%db", i ) ), 2 * i + 1 );
++	}
++	cl_UseProgram( 0 );
++	return prog;
++}
++
++static image_t *R_ClAnimatedImage( const textureBundle_t *bundle )
++{
++	int64_t index;
++	if ( bundle->numImageAnimations <= 1 )
++		return bundle->image[0];
++	index = tess.shaderTime * bundle->imageAnimationSpeed * FUNCTABLE_SIZE;
++	index >>= FUNCTABLE_SIZE2;
++	if ( index < 0 )
++		index = 0;
++	while ( index >= bundle->numImageAnimations )
++		index -= bundle->numImageAnimations;
++	return bundle->image[index];
++}
++
++static void R_ClBindUnit( int unit, image_t *image )
++{
++	qglActiveTextureARB( GL_TEXTURE0_ARB + unit );
++	qglBindTexture( GL_TEXTURE_2D, image->texnum );
++}
++
++/* returns qtrue if the stages were drawn here */
++static qboolean RB_CollapsedStages( shaderCommands_t *input )
++{
++	clProg_t key, *cp = NULL;
++	shaderStage_t *pStage;
++	int i, n = 0, b, env;
++	unsigned stage0bits = 0;
++
++	if ( !r_collapse->integer || r_lightmap->integer || backEnd.projection2D )
++		return qfalse;
++	if ( tess.shader->sort > SS_OPAQUE || tess.shader->isSky )
++		return qfalse;
++
++	memset( &key, 0, sizeof( key ) );
++	for ( i = 0; i < MAX_SHADER_STAGES && tess.xstages[i]; i++ ) {
++		pStage = tess.xstages[i];
++		if ( i >= CL_MAX_STAGES )
++			return qfalse;
++		if ( pStage->bundle[0].isVideoMap || pStage->bundle[1].isVideoMap || !pStage->bundle[0].image[0] )
++			return qfalse;
++		env = 0;
++		if ( pStage->bundle[1].image[0] ) {
++			GLenum e = tess.shader->multitextureEnv;
++			env = e == GL_MODULATE ? 1 : e == GL_ADD ? 2 : e == GL_DECAL ? 3 : -1;
++			if ( env < 0 )
++				return qfalse;
++		}
++		if ( i == 0 ) {
++			// base pass must be opaque and own the depth state
++			if ( pStage->stateBits & ( GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS ) )
++				return qfalse;
++			stage0bits = pStage->stateBits;
++		} else {
++			// later passes: no depth writes of their own
++			if ( pStage->stateBits & GLS_DEPTHMASK_TRUE )
++				return qfalse;
++		}
++		key.key[i] = ( pStage->stateBits & ( GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS | GLS_ATEST_BITS ) ) | ( (unsigned)env << 24 );
++		n++;
++	}
++	if ( n < 2 )
++		return qfalse;
++	if ( !R_CollapseLoad() )
++		return qfalse;
++
++	key.numStages = n;
++	for ( i = 0; i < clNumProgs; i++ )
++		if ( clProgs[i].numStages == n && !memcmp( clProgs[i].key, key.key, sizeof( key.key ) ) ) {
++			cp = &clProgs[i];
++			break;
++		}
++	if ( !cp ) {
++		if ( clNumProgs >= CL_MAX_PROGS )
++			return qfalse;
++		cp = &clProgs[clNumProgs++];
++		*cp = key;
++		cp->prog = R_ClBuildProgram( cp );
++		cp->bad = !cp->prog;
++	}
++	if ( cp->bad )
++		return qfalse;
++
++	// per-stage vertex colors and texcoords, generated by the usual CPU code
++	for ( i = 0; i < n; i++ ) {
++		pStage = tess.xstages[i];
++		ComputeColors( pStage );
++		ComputeTexCoords( pStage );
++		Com_Memcpy( clColors[i], input->svars.colors, input->numVertexes * sizeof( color4ub_t ) );
++		for ( b = 0; b < 2; b++ ) {
++			if ( b == 1 && !pStage->bundle[1].image[0] ) {
++				Com_Memcpy( clTc[i][1], input->svars.texcoords[0], input->numVertexes * sizeof( vec2_t ) );
++				continue;
++			}
++			Com_Memcpy( clTc[i][b], input->svars.texcoords[b], input->numVertexes * sizeof( vec2_t ) );
++		}
++	}
++	// interleave tc0/tc1 per stage into vec4 (reuse clTc[i][0] storage? keep simple: two attribs packed by stride)
++	{
++		static vec4_t tc4[CL_MAX_STAGES][SHADER_MAX_VERTEXES];
++		int v;
++		for ( i = 0; i < n; i++ )
++			for ( v = 0; v < input->numVertexes; v++ ) {
++				tc4[i][v][0] = clTc[i][0][v][0]; tc4[i][v][1] = clTc[i][0][v][1];
++				tc4[i][v][2] = clTc[i][1][v][0]; tc4[i][v][3] = clTc[i][1][v][1];
++			}
++
++		GL_State( stage0bits );
++		for ( i = 0; i < n; i++ ) {
++			pStage = tess.xstages[i];
++			R_ClBindUnit( 2 * i, R_ClAnimatedImage( &pStage->bundle[0] ) );
++			R_ClBindUnit( 2 * i + 1, pStage->bundle[1].image[0] ? R_ClAnimatedImage( &pStage->bundle[1] ) : R_ClAnimatedImage( &pStage->bundle[0] ) );
++			cl_EnableVertexAttribArray( 1 + 2 * i );
++			cl_VertexAttribPointer( 1 + 2 * i, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, clColors[i] );
++			cl_EnableVertexAttribArray( 2 + 2 * i );
++			cl_VertexAttribPointer( 2 + 2 * i, 4, GL_FLOAT, GL_FALSE, 0, tc4[i] );
++		}
++		cl_UseProgram( cp->prog );
++		r_pixKind = 0;
++		R_DrawElements( input->numIndexes, input->indexes );
++		cl_UseProgram( 0 );
++		for ( i = 0; i < n; i++ ) {
++			cl_DisableVertexAttribArray( 1 + 2 * i );
++			cl_DisableVertexAttribArray( 2 + 2 * i );
++		}
++	}
++
++	// restore the renderer's texture-unit cache: units 0/1 were rebound behind
++	// GL_Bind's back, so forget what it thinks is bound there
++	glState.currenttextures[0] = glState.currenttextures[1] = 0;
++	qglActiveTextureARB( GL_TEXTURE0_ARB + glState.currenttmu );
++	return qtrue;
++}
+ /*
+ ** RB_IterateStagesGeneric
+ */
+@@ -929,6 +1438,9 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ {
+ 	int stage;
+ 
++	if ( RB_CollapsedStages( input ) )	// LinHT: all stages in one pass
++		return;
++
+ 	for ( stage = 0; stage < MAX_SHADER_STAGES; stage++ )
+ 	{
+ 		shaderStage_t *pStage = tess.xstages[stage];
+@@ -940,6 +1452,7 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+ 
+ 		ComputeColors( pStage );
+ 		ComputeTexCoords( pStage );
++		r_pixKind = stage;	// LinHT pixStats
+ 
+ 		if ( !setArraysOnce )
+ 		{
+@@ -1103,6 +1616,7 @@ void RB_StageIteratorGeneric( void )
+ */
+ void RB_StageIteratorVertexLitTexture( void )
+ {
++	r_pixKind = 0;	// LinHT pixStats
+ 	shaderCommands_t *input;
+ 	shader_t		*shader;
+ 
+@@ -1179,6 +1693,7 @@ void RB_StageIteratorVertexLitTexture( void )
+ //define	REPLACE_MODE
+ 
+ void RB_StageIteratorLightmappedMultitexture( void ) {
++	r_pixKind = 0;	// LinHT pixStats
+ 	shaderCommands_t *input;
+ 	shader_t		*shader;
+ 
+diff --git a/code/renderergl1/tr_shader.c b/code/renderergl1/tr_shader.c
+index 109a0ed..669d50e 100644
+--- a/code/renderergl1/tr_shader.c
++++ b/code/renderergl1/tr_shader.c
+@@ -2213,6 +2213,14 @@ static shader_t *FinishShader( void ) {
+ 	//
+ 	if ( shader.isSky ) {
+ 		shader.sort = SS_ENVIRONMENT;
++		// LinHT: r_skyLast draws the sky right after the opaque world instead
++		// of before it. The sky sits at depth 1.0 (glDepthRange 1,1) with a
++		// LEQUAL test, so it still fills exactly the pixels no opaque surface
++		// covers, but hidden sky pixels are now rejected by the depth test
++		// before they are shaded. Transparent surfaces (sort >= 4) still come
++		// after it. Identical image, much less work for a software rasterizer.
++		if ( r_skyLast->integer )
++			shader.sort = SS_OPAQUE + 0.5f;
+ 	}
+ 
+ 	//
+diff --git a/code/renderergl1/tr_sky.c b/code/renderergl1/tr_sky.c
+index 304d01e..4ab94c5 100644
+--- a/code/renderergl1/tr_sky.c
++++ b/code/renderergl1/tr_sky.c
+@@ -373,6 +373,9 @@ static int	sky_texorder[6] = {0,2,1,3,4,5};
+ static vec3_t	s_skyPoints[SKY_SUBDIVISIONS+1][SKY_SUBDIVISIONS+1];
+ static float	s_skyTexCoords[SKY_SUBDIVISIONS+1][SKY_SUBDIVISIONS+1][2];
+ 
++void R_PixSkyBegin( void );
++void R_PixSkyEnd( void );
++
+ static void DrawSkySide( struct image_s *image, const int mins[2], const int maxs[2] )
+ {
+ 	int s, t;
+@@ -381,6 +384,7 @@ static void DrawSkySide( struct image_s *image, const int mins[2], const int max
+ 
+ 	for ( t = mins[1]+HALF_SKY_SUBDIVISIONS; t < maxs[1]+HALF_SKY_SUBDIVISIONS; t++ )
+ 	{
++		R_PixSkyBegin();
+ 		qglBegin( GL_TRIANGLE_STRIP );
+ 
+ 		for ( s = mins[0]+HALF_SKY_SUBDIVISIONS; s <= maxs[0]+HALF_SKY_SUBDIVISIONS; s++ )
+@@ -393,6 +397,7 @@ static void DrawSkySide( struct image_s *image, const int mins[2], const int max
+ 		}
+ 
+ 		qglEnd();
++		R_PixSkyEnd();
+ 	}
+ }
+ 
+diff --git a/code/sdl/sdl_glimp.c b/code/sdl/sdl_glimp.c
+index d5c38f6..03423e9 100644
+--- a/code/sdl/sdl_glimp.c
++++ b/code/sdl/sdl_glimp.c
+@@ -86,8 +86,18 @@ QGL_EXT_direct_state_access_PROCS;
+ GLimp_Shutdown
+ ===============
+ */
++static void GLimp_FrameSyncReset( void );
++static void GLimp_UvcShutdown( void );
++
++void *GLimp_GetProcAddress( const char *name )	// LinHT: for renderer diagnostics
++{
++	return SDL_GL_GetProcAddress( name );
++}
++
+ void GLimp_Shutdown( void )
+ {
++	GLimp_FrameSyncReset();
++	GLimp_UvcShutdown();
+ 	ri.IN_Shutdown();
+ 
+ 	SDL_QuitSubSystem( SDL_INIT_VIDEO );
+@@ -1182,14 +1192,539 @@ GLimp_EndFrame
+ Responsible for doing a swapbuffers
+ ===============
+ */
++/*
++LinHT: bounded frame pipelining.
++r_frameSync N (1..2): flush every frame, fence it, and wait only for the frame
++N frames back. Keeps a software rasterizer (llvmpipe) busy on the previous frame
++while the CPU prepares the next one, without letting queued frames pile up
++(offscreen pbuffers never flush on swap). Use with r_finish 0.
++*/
++#define FRAME_FENCES 3
++static GLsync frameFences[FRAME_FENCES];
++static int frameFenceIdx;
++static GLsync (APIENTRYP fs_FenceSync)( GLenum condition, GLbitfield flags );
++static GLenum (APIENTRYP fs_ClientWaitSync)( GLsync sync, GLbitfield flags, GLuint64 timeout );
++static void (APIENTRYP fs_DeleteSync)( GLsync sync );
++static cvar_t *r_frameSync;
++
++static void GLimp_FrameSyncReset( void )
++{
++	int i;
++	for ( i = 0; i < FRAME_FENCES; i++ )
++		frameFences[i] = NULL;	// context is gone, objects died with it
++	frameFenceIdx = 0;
++	fs_FenceSync = NULL;
++	fs_ClientWaitSync = NULL;
++	fs_DeleteSync = NULL;
++}
++
++static void GLimp_FrameSync( void )
++{
++	int depth, waitIdx;
++
++	if ( !r_frameSync )
++		r_frameSync = ri.Cvar_Get( "r_frameSync", "0", CVAR_ARCHIVE );
++	if ( r_frameSync->integer <= 0 )
++		return;
++
++	if ( !fs_FenceSync ) {
++		fs_FenceSync = SDL_GL_GetProcAddress( "glFenceSync" );
++		fs_ClientWaitSync = SDL_GL_GetProcAddress( "glClientWaitSync" );
++		fs_DeleteSync = SDL_GL_GetProcAddress( "glDeleteSync" );
++		if ( !fs_FenceSync || !fs_ClientWaitSync || !fs_DeleteSync ) {
++			ri.Printf( PRINT_WARNING, "r_frameSync: GL sync objects unavailable, using glFinish\n" );
++			ri.Cvar_Set( "r_frameSync", "0" );
++			ri.Cvar_Set( "r_finish", "1" );
++			GLimp_FrameSyncReset();
++			return;
++		}
++	}
++
++	depth = r_frameSync->integer > FRAME_FENCES - 1 ? FRAME_FENCES - 1 : r_frameSync->integer;
++
++	qglFlush();
++	if ( frameFences[frameFenceIdx] )
++		fs_DeleteSync( frameFences[frameFenceIdx] );
++	frameFences[frameFenceIdx] = fs_FenceSync( GL_SYNC_GPU_COMMANDS_COMPLETE, 0 );
++
++	waitIdx = ( frameFenceIdx + FRAME_FENCES - depth ) % FRAME_FENCES;
++	if ( frameFences[waitIdx] ) {
++		fs_ClientWaitSync( frameFences[waitIdx], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull );
++		fs_DeleteSync( frameFences[waitIdx] );
++		frameFences[waitIdx] = NULL;
++	}
++	frameFenceIdx = ( frameFenceIdx + 1 ) % FRAME_FENCES;
++}
++
++/*
++LinHT: frame export for the USB UVC gadget.
++Frames are read back one frame late (after the r_frameSync fence of that frame
++has passed), flipped, converted to YUYV (BT.601 limited range) and published
++into a shared-memory triple buffer read by linht-uvc.
++ r_uvcOut 1: blit the back buffer into one of two FBO renderbuffers, read the
++             previous one back with glReadPixels.
++ r_uvcOut 2: glReadPixels the back buffer into one of two pixel-pack buffers
++             (queued in GL order, no framebuffer switches), map the previous
++             one. Classic async readback; avoids stalling on the frame in flight.
++ r_uvcOut 3: render every frame directly into one of two offscreen FBOs
++             (alternating, shared depth/stencil). No copy at all: the frame
++             before is read back once its fence has passed, while llvmpipe is
++             still rasterizing the current one into the other FBO.
++ r_uvcOut 4: like 3, but the two color buffers are textures living in our own
++             memfds (GL_EXT_memory_object_fd), so the finished frame is read
++             straight from memory with no GL call at all (any GL readback makes
++             llvmpipe flush and wait for the frame in flight). llvmpipe only;
++             falls back to mode 3 if the import is refused.
++ r_uvcStats 1: print average time spent in each export stage every 200 frames.
++*/
++#include <sys/mman.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <time.h>
++#include "../../../linht/q3frame_shm.h"
++#ifndef MFD_CLOEXEC
++#define MFD_CLOEXEC 0x0001U
++int memfd_create( const char *name, unsigned int flags );
++#endif
++
++static cvar_t *r_uvcOut, *r_uvcStats, *r_uvcDump, *r_uvcEarly;
++static int uvcDumpCount;	// frames published since the renderer started
++static qboolean uvcPendingDone;	// pending frame already published early
++static unsigned uvcEarly, uvcLate;	// r_uvcStats: frames published mid-frame / at frame end
++static int uvcMode;
++static GLuint uvcFbo[2], uvcRb[2], uvcPbo[2], uvcDs;
++static GLuint uvcTex[2], uvcMem[2];
++static int uvcMemFd[2] = { -1, -1 };
++static byte *uvcMemMap[2];
++static size_t uvcMemSize, uvcMemOff, uvcMemStride;
++static void (APIENTRYP fx_CreateMemoryObjectsEXT)( GLsizei n, GLuint *mo );
++static void (APIENTRYP fx_DeleteMemoryObjectsEXT)( GLsizei n, const GLuint *mo );
++static void (APIENTRYP fx_ImportMemoryFdEXT)( GLuint mo, GLuint64 size, GLenum type, GLint fd );
++static void (APIENTRYP fx_TexStorageMem2DEXT)( GLenum target, GLsizei levels, GLenum fmt, GLsizei w, GLsizei h, GLuint mo, GLuint64 off );
++static void (APIENTRYP fx_FramebufferTexture2D)( GLenum target, GLenum att, GLenum textarget, GLuint tex, GLint level );
++static int uvcW, uvcH, uvcCur, uvcPending = -1;
++static byte *uvcRgba;
++static q3frame_shm_t *uvcShm;
++static size_t uvcShmSize;
++static void (APIENTRYP fx_GenFramebuffers)( GLsizei n, GLuint *ids );
++static void (APIENTRYP fx_DeleteFramebuffers)( GLsizei n, const GLuint *ids );
++static void (APIENTRYP fx_BindFramebuffer)( GLenum target, GLuint fb );
++static void (APIENTRYP fx_GenRenderbuffers)( GLsizei n, GLuint *ids );
++static void (APIENTRYP fx_DeleteRenderbuffers)( GLsizei n, const GLuint *ids );
++static void (APIENTRYP fx_BindRenderbuffer)( GLenum target, GLuint rb );
++static void (APIENTRYP fx_RenderbufferStorage)( GLenum target, GLenum fmt, GLsizei w, GLsizei h );
++static void (APIENTRYP fx_FramebufferRenderbuffer)( GLenum target, GLenum att, GLenum rbtarget, GLuint rb );
++static GLenum (APIENTRYP fx_CheckFramebufferStatus)( GLenum target );
++static void (APIENTRYP fx_BlitFramebuffer)( GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum );
++static GLboolean (APIENTRYP fx_IsEnabled)( GLenum cap );
++static void (APIENTRYP fx_GenBuffers)( GLsizei n, GLuint *ids );
++static void (APIENTRYP fx_DeleteBuffers)( GLsizei n, const GLuint *ids );
++static void (APIENTRYP fx_BindBuffer)( GLenum target, GLuint buf );
++static void (APIENTRYP fx_BufferData)( GLenum target, GLsizeiptr size, const void *data, GLenum usage );
++static void *(APIENTRYP fx_MapBufferRange)( GLenum target, GLintptr off, GLsizeiptr len, GLbitfield access );
++static GLboolean (APIENTRYP fx_UnmapBuffer)( GLenum target );
++
++/* per-stage timing, microseconds */
++static uint64_t uvcT[4];	/* capture, swap+fence, publish(read+convert), frames */
++static uint64_t uvcFrameT0;
++static uint64_t GLimp_Usec( void )
++{
++	struct timespec ts;
++	clock_gettime( CLOCK_MONOTONIC, &ts );
++	return (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000;
++}
++
++static void GLimp_UvcFreeMem( qboolean gl );
++
++static void GLimp_UvcShutdown( void )
++{
++	// GL objects die with the context; only drop our references and host memory
++	uvcFbo[0] = uvcFbo[1] = uvcRb[0] = uvcRb[1] = uvcPbo[0] = uvcPbo[1] = uvcDs = 0;
++	GLimp_UvcFreeMem( qfalse );
++	uvcW = uvcH = 0;
++	uvcMode = 0;
++	uvcPending = -1;
++	uvcPendingDone = qfalse;
++	fx_GenFramebuffers = NULL;
++	if ( uvcRgba ) { free( uvcRgba ); uvcRgba = NULL; }
++	if ( uvcShm ) { munmap( uvcShm, uvcShmSize ); uvcShm = NULL; }
++}
++
++static void GLimp_UvcFreeMem( qboolean gl )
++{
++	int i;
++	if ( gl && uvcTex[0] ) {
++		qglDeleteTextures( 2, uvcTex );
++		if ( fx_DeleteMemoryObjectsEXT ) fx_DeleteMemoryObjectsEXT( 2, uvcMem );
++	}
++	uvcTex[0] = uvcTex[1] = uvcMem[0] = uvcMem[1] = 0;
++	for ( i = 0; i < 2; i++ ) {
++		if ( uvcMemMap[i] ) { munmap( uvcMemMap[i], uvcMemSize ); uvcMemMap[i] = NULL; }
++		if ( uvcMemFd[i] >= 0 ) { close( uvcMemFd[i] ); uvcMemFd[i] = -1; }
++	}
++}
++
++static void GLimp_UvcFreeGL( void )
++{
++	if ( uvcFbo[0] ) {
++		fx_DeleteFramebuffers( 2, uvcFbo );
++		fx_DeleteRenderbuffers( 2, uvcRb );
++		uvcFbo[0] = uvcFbo[1] = uvcRb[0] = uvcRb[1] = 0;
++	}
++	if ( uvcDs ) {
++		fx_DeleteRenderbuffers( 1, &uvcDs );
++		uvcDs = 0;
++	}
++	GLimp_UvcFreeMem( qtrue );
++	fx_BindFramebuffer( GL_FRAMEBUFFER, 0 );
++	if ( uvcPbo[0] ) {
++		fx_DeleteBuffers( 2, uvcPbo );
++		uvcPbo[0] = uvcPbo[1] = 0;
++	}
++}
++
++/*
++Memory llvmpipe will accept through glImportMemoryFdEXT: a memfd that starts
++with Mesa's os_memory_fd header { size_t size; size_t offset; uint8_t uuid[16] },
++uuid = first 16 bytes of SHA-1("llvmpipe" MESA_GIT_SHA1). Ubuntu's Mesa 25.2.8
++has an empty MESA_GIT_SHA1. Texture data starts at 'offset'; llvmpipe lays
++RGBA8 out linearly with rows padded to 64 bytes, row 0 = GL y 0 (bottom).
++*/
++static const byte uvcLlvmpipeUuid[16] = {
++	0x6c, 0xb9, 0xee, 0x07, 0x4a, 0x0b, 0xad, 0x7b, 0x01, 0x2e, 0x1b, 0xe9, 0x69, 0x7e, 0x53, 0x0f
++};
++
++static qboolean GLimp_UvcCreateMemTex( int i )
++{
++	struct { size_t size; size_t offset; byte uuid[16]; } hdr;
++	GLint prevTex = 0;
++	int fd;
++
++	uvcMemStride = ( uvcW * 4 + 63 ) & ~63;
++	uvcMemOff = 4096;
++	uvcMemSize = uvcMemOff + uvcMemStride * ( ( uvcH + 3 ) & ~3 ) + 65536;
++
++	fd = memfd_create( "q3uvc", MFD_CLOEXEC );
++	if ( fd < 0 || ftruncate( fd, uvcMemSize ) < 0 )
++		return qfalse;
++	hdr.size = uvcMemSize;
++	hdr.offset = uvcMemOff;
++	memcpy( hdr.uuid, uvcLlvmpipeUuid, 16 );
++	if ( pwrite( fd, &hdr, sizeof( hdr ), 0 ) != sizeof( hdr ) ) { close( fd ); return qfalse; }
++	uvcMemMap[i] = mmap( NULL, uvcMemSize, PROT_READ, MAP_SHARED, fd, 0 );
++	if ( uvcMemMap[i] == MAP_FAILED ) { uvcMemMap[i] = NULL; close( fd ); return qfalse; }
++	uvcMemFd[i] = fd;
++
++	fx_CreateMemoryObjectsEXT( 1, &uvcMem[i] );
++	fx_ImportMemoryFdEXT( uvcMem[i], uvcMemSize - uvcMemOff, GL_HANDLE_TYPE_OPAQUE_FD_EXT, dup( fd ) );	// GL owns the dup
++
++	qglGetIntegerv( GL_TEXTURE_BINDING_2D, &prevTex );
++	qglGenTextures( 1, &uvcTex[i] );
++	qglBindTexture( GL_TEXTURE_2D, uvcTex[i] );
++	while ( qglGetError() != GL_NO_ERROR )
++		;
++	fx_TexStorageMem2DEXT( GL_TEXTURE_2D, 1, GL_RGBA8, uvcW, uvcH, uvcMem[i], 0 );
++	if ( qglGetError() != GL_NO_ERROR ) {
++		qglBindTexture( GL_TEXTURE_2D, prevTex );
++		return qfalse;
++	}
++	qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
++	qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
++	qglBindTexture( GL_TEXTURE_2D, prevTex );	// keep the renderer's binding cache valid
++	return qtrue;
++}
++
++static qboolean GLimp_UvcInit( int mode )
++{
++	int fd, i;
++
++	if ( !fx_GenFramebuffers ) {
++#define FX(v, n) v = SDL_GL_GetProcAddress( n ); if ( !v ) { ri.Printf( PRINT_WARNING, "r_uvcOut: missing %s\n", n ); return qfalse; }
++		FX( fx_GenFramebuffers, "glGenFramebuffers" )
++		FX( fx_DeleteFramebuffers, "glDeleteFramebuffers" )
++		FX( fx_BindFramebuffer, "glBindFramebuffer" )
++		FX( fx_GenRenderbuffers, "glGenRenderbuffers" )
++		FX( fx_DeleteRenderbuffers, "glDeleteRenderbuffers" )
++		FX( fx_BindRenderbuffer, "glBindRenderbuffer" )
++		FX( fx_RenderbufferStorage, "glRenderbufferStorage" )
++		FX( fx_FramebufferRenderbuffer, "glFramebufferRenderbuffer" )
++		FX( fx_CheckFramebufferStatus, "glCheckFramebufferStatus" )
++		FX( fx_BlitFramebuffer, "glBlitFramebuffer" )
++		FX( fx_IsEnabled, "glIsEnabled" )
++		FX( fx_GenBuffers, "glGenBuffers" )
++		FX( fx_DeleteBuffers, "glDeleteBuffers" )
++		FX( fx_BindBuffer, "glBindBuffer" )
++		FX( fx_BufferData, "glBufferData" )
++		FX( fx_MapBufferRange, "glMapBufferRange" )
++		FX( fx_UnmapBuffer, "glUnmapBuffer" )
++		FX( fx_FramebufferTexture2D, "glFramebufferTexture2D" )
++#undef FX
++		fx_CreateMemoryObjectsEXT = SDL_GL_GetProcAddress( "glCreateMemoryObjectsEXT" );
++		fx_DeleteMemoryObjectsEXT = SDL_GL_GetProcAddress( "glDeleteMemoryObjectsEXT" );
++		fx_ImportMemoryFdEXT = SDL_GL_GetProcAddress( "glImportMemoryFdEXT" );
++		fx_TexStorageMem2DEXT = SDL_GL_GetProcAddress( "glTexStorageMem2DEXT" );
++	}
++
++	if ( uvcMode == mode && uvcW == ( glConfig.vidWidth & ~1 ) && uvcH == glConfig.vidHeight )
++		return qtrue;
++
++	GLimp_UvcFreeGL();
++	uvcW = glConfig.vidWidth & ~1;	// YUYV needs even width
++	uvcH = glConfig.vidHeight;
++
++	if ( mode == 4 ) {
++		if ( !fx_CreateMemoryObjectsEXT || !fx_ImportMemoryFdEXT || !fx_TexStorageMem2DEXT ||
++		     !GLimp_UvcCreateMemTex( 0 ) || !GLimp_UvcCreateMemTex( 1 ) ) {
++			ri.Printf( PRINT_WARNING, "r_uvcOut 4: memory-object import refused, using mode 3\n" );
++			GLimp_UvcFreeMem( qtrue );
++			ri.Cvar_Set( "r_uvcOut", "3" );
++			mode = 3;
++		}
++	}
++
++	if ( mode == 1 || mode == 3 || mode == 4 ) {
++		fx_GenFramebuffers( 2, uvcFbo );
++		fx_GenRenderbuffers( 2, uvcRb );
++		if ( mode >= 3 ) {
++			fx_GenRenderbuffers( 1, &uvcDs );
++			fx_BindRenderbuffer( GL_RENDERBUFFER, uvcDs );
++			fx_RenderbufferStorage( GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, uvcW, uvcH );
++		}
++		for ( i = 0; i < 2; i++ ) {
++			fx_BindFramebuffer( GL_FRAMEBUFFER, uvcFbo[i] );
++			if ( mode == 4 )
++				fx_FramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, uvcTex[i], 0 );
++			else {
++				fx_BindRenderbuffer( GL_RENDERBUFFER, uvcRb[i] );
++				fx_RenderbufferStorage( GL_RENDERBUFFER, GL_RGBA8, uvcW, uvcH );
++				fx_FramebufferRenderbuffer( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, uvcRb[i] );
++			}
++			if ( mode >= 3 )
++				fx_FramebufferRenderbuffer( GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, uvcDs );
++			if ( fx_CheckFramebufferStatus( GL_FRAMEBUFFER ) != GL_FRAMEBUFFER_COMPLETE ) {
++				ri.Printf( PRINT_WARNING, "r_uvcOut: FBO incomplete\n" );
++				fx_BindFramebuffer( GL_FRAMEBUFFER, 0 );
++				return qfalse;
++			}
++		}
++		fx_BindFramebuffer( GL_FRAMEBUFFER, 0 );
++		fx_BindRenderbuffer( GL_RENDERBUFFER, 0 );
++	} else {
++		fx_GenBuffers( 2, uvcPbo );
++		for ( i = 0; i < 2; i++ ) {
++			fx_BindBuffer( GL_PIXEL_PACK_BUFFER, uvcPbo[i] );
++			fx_BufferData( GL_PIXEL_PACK_BUFFER, uvcW * uvcH * 4, NULL, GL_STREAM_READ );
++		}
++		fx_BindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
++	}
++	uvcMode = mode;
++	uvcPending = -1;
++
++	free( uvcRgba );
++	uvcRgba = malloc( uvcW * uvcH * 4 );
++
++	if ( uvcShm ) { munmap( uvcShm, uvcShmSize ); uvcShm = NULL; }
++	uvcShmSize = Q3FRAME_SHM_SIZE( uvcW, uvcH );
++	fd = open( Q3FRAME_SHM_PATH, O_RDWR | O_CREAT, 0666 );
++	if ( fd < 0 || ftruncate( fd, uvcShmSize ) < 0 ) {
++		ri.Printf( PRINT_WARNING, "r_uvcOut: cannot create %s\n", Q3FRAME_SHM_PATH );
++		if ( fd >= 0 ) close( fd );
++		return qfalse;
++	}
++	uvcShm = mmap( NULL, uvcShmSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++	close( fd );
++	if ( uvcShm == MAP_FAILED ) { uvcShm = NULL; return qfalse; }
++	uvcShm->width = uvcW;
++	uvcShm->height = uvcH;
++	uvcShm->stride = uvcW * 2;
++	__atomic_store_n( &uvcShm->magic, Q3FRAME_MAGIC, __ATOMIC_RELEASE );
++	if ( mode >= 3 ) {
++		// from now on the renderer draws into FBO[uvcCur]
++		uvcCur = 0;
++		fx_BindFramebuffer( GL_FRAMEBUFFER, uvcFbo[uvcCur] );
++		qglViewport( 0, 0, uvcW, uvcH );
++	}
++	ri.Printf( PRINT_ALL, "r_uvcOut %d: exporting %dx%d YUYV via %s (%s)\n", mode, uvcW, uvcH,
++		Q3FRAME_SHM_PATH, mode == 1 ? "FBO blit" : mode == 2 ? "async PBO" : mode == 3 ? "render to alternating FBOs" : "render to memfd textures, no readback" );
++	return qtrue;
++}
++
++// queue the capture of the finished back buffer; runs in GL command order
++static void GLimp_UvcCapture( void )
++{
++	GLboolean scissor;
++	int mode;
++
++	if ( !r_uvcOut ) {
++		r_uvcOut = ri.Cvar_Get( "r_uvcOut", "0", CVAR_ARCHIVE );
++		r_uvcStats = ri.Cvar_Get( "r_uvcStats", "0", 0 );
++		r_uvcDump = ri.Cvar_Get( "r_uvcDump", "0", 0 );
++		r_uvcEarly = ri.Cvar_Get( "r_uvcEarly", "0", CVAR_ARCHIVE );
++	}
++	mode = r_uvcOut->integer;
++	if ( mode <= 0 ) {
++		if ( uvcShm ) { GLimp_UvcFreeGL(); GLimp_UvcShutdown(); }
++		return;
++	}
++	if ( mode > 4 )
++		mode = 4;
++	if ( !GLimp_UvcInit( mode ) ) {
++		ri.Cvar_Set( "r_uvcOut", "0" );
++		return;
++	}
++
++	if ( mode >= 3 ) {
++		// nothing to copy: this frame was rendered into uvcFbo[uvcCur]
++	} else if ( mode == 1 ) {
++		scissor = fx_IsEnabled( GL_SCISSOR_TEST );
++		if ( scissor ) qglDisable( GL_SCISSOR_TEST );
++		fx_BindFramebuffer( GL_READ_FRAMEBUFFER, 0 );
++		fx_BindFramebuffer( GL_DRAW_FRAMEBUFFER, uvcFbo[uvcCur] );
++		fx_BlitFramebuffer( 0, 0, uvcW, uvcH, 0, 0, uvcW, uvcH, GL_COLOR_BUFFER_BIT, GL_NEAREST );
++		fx_BindFramebuffer( GL_FRAMEBUFFER, 0 );
++		if ( scissor ) qglEnable( GL_SCISSOR_TEST );
++	} else {
++		fx_BindBuffer( GL_PIXEL_PACK_BUFFER, uvcPbo[uvcCur] );
++		qglReadPixels( 0, 0, uvcW, uvcH, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0 );
++		fx_BindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
++	}
++}
++
++static void GLimp_UvcConvert( const byte *rgba, int stride, byte *yuyv, int w, int h )
++{
++	int x, y;
++	for ( y = 0; y < h; y++ ) {
++		const byte *s = rgba + ( h - 1 - y ) * stride;	// GL is bottom-up
++		byte *d = yuyv + y * w * 2;
++		for ( x = 0; x < w; x += 2, s += 8, d += 4 ) {
++			int r0 = s[0], g0 = s[1], b0 = s[2], r1 = s[4], g1 = s[5], b1 = s[6];
++			int r = r0 + r1, g = g0 + g1, b = b0 + b1;
++			d[0] = (byte)( ( ( 66 * r0 + 129 * g0 + 25 * b0 + 128 ) >> 8 ) + 16 );
++			d[1] = (byte)( ( ( -38 * r - 74 * g + 112 * b + 256 ) >> 9 ) + 128 );
++			d[2] = (byte)( ( ( 66 * r1 + 129 * g1 + 25 * b1 + 128 ) >> 8 ) + 16 );
++			d[3] = (byte)( ( ( 112 * r - 94 * g - 18 * b + 256 ) >> 9 ) + 128 );
++		}
++	}
++}
++
++// read back the frame captured last time (its fence has already passed when
++// r_frameSync >= 1, so llvmpipe has nothing left to finish on that buffer)
++static void GLimp_UvcPublishPending( void )
++{
++	uint32_t seq;
++	const byte *src = NULL;
++
++	if ( uvcPending >= 0 && !uvcPendingDone ) {
++		uvcPendingDone = qtrue;
++		if ( uvcMode == 4 ) {
++			// fence of that frame has passed: llvmpipe is done writing it
++			src = uvcMemMap[uvcPending] + uvcMemOff;
++		} else if ( uvcMode == 1 || uvcMode == 3 ) {
++			fx_BindFramebuffer( GL_READ_FRAMEBUFFER, uvcFbo[uvcPending] );
++			qglReadPixels( 0, 0, uvcW, uvcH, GL_RGBA, GL_UNSIGNED_BYTE, uvcRgba );
++			fx_BindFramebuffer( GL_READ_FRAMEBUFFER, uvcMode == 3 ? uvcFbo[uvcCur] : 0 );
++			src = uvcRgba;
++		} else {
++			fx_BindBuffer( GL_PIXEL_PACK_BUFFER, uvcPbo[uvcPending] );
++			src = fx_MapBufferRange( GL_PIXEL_PACK_BUFFER, 0, uvcW * uvcH * 4, GL_MAP_READ_BIT );
++		}
++		if ( src ) {
++			seq = __atomic_load_n( &uvcShm->seq, __ATOMIC_RELAXED ) + 1;
++			if ( r_uvcDump && r_uvcDump->integer == ++uvcDumpCount ) {	// LinHT: exact A/B image checks
++				FILE *f = fopen( va( "/root/q3/frame_%d.rgba", uvcDumpCount ), "wb" );
++				if ( f ) {
++					int y;
++					int st = uvcMode == 4 ? (int)uvcMemStride : uvcW * 4;
++					for ( y = 0; y < uvcH; y++ )	// store top-down
++						fwrite( src + ( uvcH - 1 - y ) * st, 1, uvcW * 4, f );
++					fclose( f );
++					ri.Printf( PRINT_ALL, "r_uvcDump: wrote frame %d\n", uvcDumpCount );
++				}
++			}
++			GLimp_UvcConvert( src, uvcMode == 4 ? (int)uvcMemStride : uvcW * 4, Q3FRAME_BUF( uvcShm, seq ), uvcW, uvcH );
++			__atomic_store_n( &uvcShm->seq, seq, __ATOMIC_RELEASE );
++		}
++		if ( uvcMode == 2 ) {
++			if ( src ) fx_UnmapBuffer( GL_PIXEL_PACK_BUFFER );
++			fx_BindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
++		}
++	}
++}
++
++/*
++LinHT: called by the renderer every few draw calls during the next frame.
++In mode 4 the pending frame lives in our own memory: as soon as its fence has
++signaled (checked with timeout 0 and no flush, so llvmpipe's scene is not split)
++it is converted and handed to linht-uvc, instead of waiting for the end of the
++frame being built now. Cuts display latency by up to one frame time.
++*/
++void GLimp_UvcPoll( void )
++{
++	GLsync f;
++	GLenum r;
++
++	if ( !r_uvcEarly || !r_uvcEarly->integer )	// off by default: measured -2..3% fps for ~20% of frames early
++		return;
++	if ( uvcMode != 4 || !uvcShm || uvcPending < 0 || uvcPendingDone || !fs_ClientWaitSync )
++		return;
++	f = frameFences[( frameFenceIdx + FRAME_FENCES - 1 ) % FRAME_FENCES];
++	if ( !f )
++		return;
++	r = fs_ClientWaitSync( f, 0, 0 );
++	if ( r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED ) {
++		GLimp_UvcPublishPending();
++		uvcEarly++;
++	}
++}
++
++static void GLimp_UvcPublish( void )
++{
++	if ( !uvcShm )
++		return;
++	if ( uvcPending >= 0 && !uvcPendingDone )
++		uvcLate++;
++	GLimp_UvcPublishPending();
++	uvcPendingDone = qfalse;
++	uvcPending = uvcCur;
++	uvcCur ^= 1;
++	if ( uvcMode >= 3 )	// next frame draws into the other FBO
++		fx_BindFramebuffer( GL_FRAMEBUFFER, uvcFbo[uvcCur] );
++}
++
+ void GLimp_EndFrame( void )
+ {
++	uint64_t t0, t1, t2, t3;
++
++	t0 = GLimp_Usec();
++	GLimp_UvcCapture();
++	t1 = GLimp_Usec();
++
+ 	// don't flip if drawing to front buffer
+ 	if ( Q_stricmp( r_drawBuffer->string, "GL_FRONT" ) != 0 )
+ 	{
+ 		SDL_GL_SwapWindow( SDL_window );
+ 	}
+ 
++	GLimp_FrameSync();
++	t2 = GLimp_Usec();
++	if ( r_uvcOut && r_uvcOut->integer )
++		GLimp_UvcPublish();
++	t3 = GLimp_Usec();
++
++	if ( r_uvcStats && r_uvcStats->integer ) {
++		uvcT[0] += t1 - t0; uvcT[1] += t2 - t1; uvcT[2] += t3 - t2; uvcT[3]++;
++		if ( uvcT[3] >= 200 ) {
++			double n = (double)uvcT[3], wall = uvcFrameT0 ? ( t3 - uvcFrameT0 ) / n : 0;
++			ri.Printf( PRINT_ALL, "uvcStats mode %d: frame %.1f ms (%.1f fps) | capture %.2f ms, swap+fence wait %.2f ms, readback+convert %.2f ms | early %u late %u\n",
++				r_uvcOut->integer, wall / 1000.0, wall > 0 ? 1e6 / wall : 0,
++				uvcT[0] / n / 1000.0, uvcT[1] / n / 1000.0, uvcT[2] / n / 1000.0, uvcEarly, uvcLate );
++			uvcEarly = uvcLate = 0;
++			uvcT[0] = uvcT[1] = uvcT[2] = uvcT[3] = 0;
++			uvcFrameT0 = t3;
++		}
++	} else
++		uvcFrameT0 = 0;
++
+ 	if( r_fullscreen->modified )
+ 	{
+ 		int         fullscreen;
+diff --git a/code/sdl/sdl_input.c b/code/sdl/sdl_input.c
+index dcc6bc5..38a8bc5 100644
+--- a/code/sdl/sdl_input.c
++++ b/code/sdl/sdl_input.c
+@@ -1027,6 +1027,143 @@ static void IN_JoyMove( void )
+ IN_ProcessEvents
+ ===============
+ */
++/*
++LinHT: remote input over UDP from linht-view on the USB host.
++in_udpPort (default 27961, 0 = off), in_udpDev (default usb0): the socket is
++bound to that interface only (SO_BINDTODEVICE), so nothing arriving over the
++radio TUN can inject input.
++*/
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <net/if.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include "../../../linht/linht_input.h"
++
++static int in_udpSock = -1;
++static cvar_t *in_udpPort, *in_udpDev;
++static byte in_udpHeld[MAX_KEYS];
++
++static void IN_UdpShutdown( void )
++{
++	if ( in_udpSock >= 0 )
++		close( in_udpSock );
++	in_udpSock = -1;
++}
++
++static void IN_UdpInit( void )
++{
++	struct sockaddr_in6 sa;
++	int off = 0;
++
++	in_udpPort = Cvar_Get( "in_udpPort", va( "%d", LINHT_INPUT_PORT ), CVAR_ARCHIVE | CVAR_LATCH );
++	in_udpDev = Cvar_Get( "in_udpDev", "usb0", CVAR_ARCHIVE | CVAR_LATCH );
++	IN_UdpShutdown();
++	if ( in_udpPort->integer <= 0 )
++		return;
++
++	in_udpSock = socket( AF_INET6, SOCK_DGRAM, 0 );
++	if ( in_udpSock < 0 ) {
++		Com_Printf( "in_udp: socket failed\n" );
++		return;
++	}
++	setsockopt( in_udpSock, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof( off ) );
++	if ( in_udpDev->string[0] &&
++	     setsockopt( in_udpSock, SOL_SOCKET, SO_BINDTODEVICE, in_udpDev->string, strlen( in_udpDev->string ) ) < 0 ) {
++		Com_Printf( "in_udp: cannot bind to device %s, remote input disabled\n", in_udpDev->string );
++		IN_UdpShutdown();
++		return;
++	}
++	memset( &sa, 0, sizeof( sa ) );
++	sa.sin6_family = AF_INET6;
++	sa.sin6_port = htons( in_udpPort->integer );
++	sa.sin6_addr = in6addr_any;
++	if ( bind( in_udpSock, (struct sockaddr *)&sa, sizeof( sa ) ) < 0 ) {
++		Com_Printf( "in_udp: bind to port %d failed\n", in_udpPort->integer );
++		IN_UdpShutdown();
++		return;
++	}
++	fcntl( in_udpSock, F_SETFL, O_NONBLOCK );
++	Com_Printf( "in_udp: remote input on %s port %d\n",
++		in_udpDev->string[0] ? in_udpDev->string : "any", in_udpPort->integer );
++}
++
++static void IN_UdpKey( keyNum_t key, qboolean down )
++{
++	if ( !key )
++		return;
++	in_udpHeld[key] = down;
++	Com_QueueEvent( in_eventTime, SE_KEY, key, down, 0, NULL );
++}
++
++static void IN_UdpProcess( void )
++{
++	linht_input_t m;
++	SDL_Keysym ks;
++	keyNum_t key;
++	int i;
++
++	if ( in_udpSock < 0 )
++		return;
++
++	while ( recv( in_udpSock, &m, sizeof( m ), 0 ) == sizeof( m ) ) {
++		if ( m.magic != LINHT_INPUT_MAGIC )
++			continue;
++		switch ( m.type ) {
++		case LI_KEY:
++			memset( &ks, 0, sizeof( ks ) );
++			ks.scancode = (SDL_Scancode)m.a;
++			ks.sym = (SDL_Keycode)m.b;
++			ks.mod = (Uint16)m.mod;
++			key = IN_TranslateSDLToQ3Key( &ks, m.down ? qtrue : qfalse );
++			IN_UdpKey( key, m.down ? qtrue : qfalse );
++			if ( m.down ) {
++				if ( key == K_BACKSPACE )
++					Com_QueueEvent( in_eventTime, SE_CHAR, CTRL('h'), 0, 0, NULL );
++				else if ( keys[K_CTRL].down && key >= 'a' && key <= 'z' )
++					Com_QueueEvent( in_eventTime, SE_CHAR, CTRL(key), 0, 0, NULL );
++			}
++			break;
++		case LI_MOTION:
++			if ( m.a || m.b )
++				Com_QueueEvent( in_eventTime, SE_MOUSE, m.a, m.b, 0, NULL );
++			break;
++		case LI_MBUTTON:
++			switch ( m.a ) {
++			case SDL_BUTTON_LEFT:   key = K_MOUSE1; break;
++			case SDL_BUTTON_MIDDLE: key = K_MOUSE3; break;
++			case SDL_BUTTON_RIGHT:  key = K_MOUSE2; break;
++			case SDL_BUTTON_X1:     key = K_MOUSE4; break;
++			case SDL_BUTTON_X2:     key = K_MOUSE5; break;
++			default:                key = 0; break;
++			}
++			IN_UdpKey( key, m.down ? qtrue : qfalse );
++			break;
++		case LI_WHEEL:
++			if ( m.b ) {
++				key = m.b > 0 ? K_MWHEELUP : K_MWHEELDOWN;
++				Com_QueueEvent( in_eventTime, SE_KEY, key, qtrue, 0, NULL );
++				Com_QueueEvent( in_eventTime, SE_KEY, key, qfalse, 0, NULL );
++			}
++			break;
++		case LI_CHAR:
++			if ( m.a > 0 ) {
++				if ( IN_IsConsoleKey( 0, m.a ) ) {
++					Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qtrue, 0, NULL );
++					Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qfalse, 0, NULL );
++				} else
++					Com_QueueEvent( in_eventTime, SE_CHAR, m.a, 0, 0, NULL );
++			}
++			break;
++		case LI_RELEASE_ALL:
++			for ( i = 1; i < MAX_KEYS; i++ )
++				if ( in_udpHeld[i] )
++					IN_UdpKey( (keyNum_t)i, qfalse );
++			break;
++		}
++	}
++}
++
+ static void IN_ProcessEvents( void )
+ {
+ 	SDL_Event e;
+@@ -1267,6 +1404,7 @@ void IN_Frame( void )
+ 		IN_ActivateMouse( cls.glconfig.isFullscreen );
+ 
+ 	IN_ProcessEvents( );
++	IN_UdpProcess( );
+ 
+ 	// Set event time for next frame to earliest possible time an event could happen
+ 	in_eventTime = Sys_Milliseconds( );
+@@ -1321,6 +1459,7 @@ void IN_Init( void *windowData )
+ 	Cvar_SetValue( "com_minimized", appState & SDL_WINDOW_MINIMIZED );
+ 
+ 	IN_InitJoystick( );
++	IN_UdpInit( );
+ 	Com_DPrintf( "------------------------------------\n" );
+ }
+ 
+@@ -1337,6 +1476,7 @@ void IN_Shutdown( void )
+ 	mouseAvailable = qfalse;
+ 
+ 	IN_ShutdownJoystick( );
++	IN_UdpShutdown( );
+ 
+ 	SDL_window = NULL;
+ }

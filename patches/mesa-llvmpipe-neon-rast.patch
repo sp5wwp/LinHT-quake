@@ -1,0 +1,184 @@
+diff --git a/src/gallium/drivers/llvmpipe/lp_rast_tri.c b/src/gallium/drivers/llvmpipe/lp_rast_tri.c
+index 4b5ef1e..4174a2b 100644
+--- a/src/gallium/drivers/llvmpipe/lp_rast_tri.c
++++ b/src/gallium/drivers/llvmpipe/lp_rast_tri.c
+@@ -486,7 +486,159 @@ lp_rast_triangle_32_3_4(struct lp_rasterizer_task *task,
+ 
+ #else
+ 
+-#if defined(_ARCH_PWR8) && UTIL_ARCH_LITTLE_ENDIAN
++#if DETECT_ARCH_AARCH64 && !defined(LP_NO_NEON)
++
++/*
++ * AArch64 NEON versions of the SSE/AltiVec mask builders and the 16x16
++ * three-plane rasterizer (LinHT / SP5WWP). Semantics are identical to the
++ * generic C build_mask_linear(): bit (row * 4 + col) is set when the edge
++ * value of that pixel is negative. Wrapping int32 arithmetic, like the C path.
++ */
++#include <arm_neon.h>
++
++/* sign bits of 16 int32 lanes (4 rows of 4) -> 16-bit mask, row-major */
++static inline unsigned
++neon_signmask4(int32x4_t r0, int32x4_t r1, int32x4_t r2, int32x4_t r3)
++{
++   static const uint8_t weights[16] = { 1, 2, 4, 8, 16, 32, 64, 128,
++                                        1, 2, 4, 8, 16, 32, 64, 128 };
++   /* 0 / -1 per lane, then narrow 32 -> 16 -> 8 bits (exact for 0 / -1) */
++   int16x8_t r01 = vcombine_s16(vmovn_s32(vshrq_n_s32(r0, 31)), vmovn_s32(vshrq_n_s32(r1, 31)));
++   int16x8_t r23 = vcombine_s16(vmovn_s32(vshrq_n_s32(r2, 31)), vmovn_s32(vshrq_n_s32(r3, 31)));
++   uint8x16_t b = vreinterpretq_u8_s8(vcombine_s8(vmovn_s16(r01), vmovn_s16(r23)));
++   b = vandq_u8(b, vld1q_u8(weights));
++   return (unsigned)vaddv_u8(vget_low_u8(b)) | ((unsigned)vaddv_u8(vget_high_u8(b)) << 8);
++}
++
++static inline unsigned
++build_mask_linear_neon(int c, int dcdx, int dcdy)
++{
++   const int32_t init[4] = { 0, dcdx, dcdx * 2, dcdx * 3 };
++   int32x4_t xdcdy = vdupq_n_s32(dcdy);
++   int32x4_t r0 = vaddq_s32(vdupq_n_s32(c), vld1q_s32(init));
++   int32x4_t r1 = vaddq_s32(r0, xdcdy);
++   int32x4_t r2 = vaddq_s32(r1, xdcdy);
++   int32x4_t r3 = vaddq_s32(r2, xdcdy);
++   return neon_signmask4(r0, r1, r2, r3);
++}
++
++static inline void
++build_masks_neon(int c,
++                 int cdiff,
++                 int dcdx,
++                 int dcdy,
++                 unsigned *outmask,
++                 unsigned *partmask)
++{
++   const int32_t init[4] = { 0, dcdx, dcdx * 2, dcdx * 3 };
++   int32x4_t xdcdy = vdupq_n_s32(dcdy);
++   int32x4_t r0 = vaddq_s32(vdupq_n_s32(c), vld1q_s32(init));
++   int32x4_t r1 = vaddq_s32(r0, xdcdy);
++   int32x4_t r2 = vaddq_s32(r1, xdcdy);
++   int32x4_t r3 = vaddq_s32(r2, xdcdy);
++   int32x4_t cio4 = vdupq_n_s32(cdiff);
++
++   *outmask |= neon_signmask4(r0, r1, r2, r3);
++   *partmask |= neon_signmask4(vaddq_s32(r0, cio4), vaddq_s32(r1, cio4),
++                               vaddq_s32(r2, cio4), vaddq_s32(r3, cio4));
++}
++
++#define NR_PLANES 3
++
++void
++lp_rast_triangle_32_3_16(struct lp_rasterizer_task *task,
++                         const union lp_rast_cmd_arg arg)
++{
++   const struct lp_rast_triangle *tri = arg.triangle.tri;
++   const struct lp_rast_plane *plane = GET_PLANES(tri);
++   const int x = (arg.triangle.plane_mask & 0xff) + task->x;
++   const int y = (arg.triangle.plane_mask >> 8) + task->y;
++
++   struct { unsigned mask:16; unsigned i:8; unsigned j:8; } out[16];
++   unsigned nr = 0;
++
++   /* lanes 0..2 = planes 0..2, lane 3 = unused zero plane */
++   const int32_t cv[4]  = { (int32_t)plane[0].c, (int32_t)plane[1].c, (int32_t)plane[2].c, 0 };
++   const int32_t dxv[4] = { plane[0].dcdx, plane[1].dcdx, plane[2].dcdx, 0 };
++   const int32_t dyv[4] = { plane[0].dcdy, plane[1].dcdy, plane[2].dcdy, 0 };
++   const int32_t eov[4] = { (int32_t)plane[0].eo, (int32_t)plane[1].eo, (int32_t)plane[2].eo, 0 };
++
++   int32x4_t c = vld1q_s32(cv);
++   int32x4_t dcdx = vnegq_s32(vld1q_s32(dxv));   /* adjust dcdx */
++   int32x4_t dcdy = vld1q_s32(dyv);
++   int32x4_t rej4 = vshlq_n_s32(vld1q_s32(eov), 2);
++
++   c = vmlaq_s32(c, dcdx, vdupq_n_s32(x));
++   c = vmlaq_s32(c, dcdy, vdupq_n_s32(y));
++
++   /* check the sign bit (< 0) instead of a less efficient <= 0 */
++   c = vsubq_s32(c, vdupq_n_s32(1));
++   rej4 = vaddq_s32(rej4, vdupq_n_s32(1));
++
++   /* span_k = { 0, dcdx_k, 2 dcdx_k, 3 dcdx_k } */
++   const int32x4_t mul0123 = { 0, 1, 2, 3 };
++   int32x4_t span_0 = vmulq_s32(vdupq_laneq_s32(dcdx, 0), mul0123);
++   int32x4_t span_1 = vmulq_s32(vdupq_laneq_s32(dcdx, 1), mul0123);
++   int32x4_t span_2 = vmulq_s32(vdupq_laneq_s32(dcdx, 2), mul0123);
++   int32x4_t dcdy_0 = vdupq_laneq_s32(dcdy, 0);
++   int32x4_t dcdy_1 = vdupq_laneq_s32(dcdy, 1);
++   int32x4_t dcdy_2 = vdupq_laneq_s32(dcdy, 2);
++   int32x4_t dcdx4 = vshlq_n_s32(dcdx, 2);
++   int32x4_t dcdy4 = vshlq_n_s32(dcdy, 2);
++
++   for (unsigned i = 0; i < 4; i++) {
++      int32x4_t cx = c;
++
++      for (unsigned j = 0; j < 4; j++) {
++         int32x4_t c4rej = vaddq_s32(cx, rej4);
++
++         /* no plane trivially rejects this 4x4 block */
++         if (vminvq_s32(c4rej) >= 0) {
++            int32x4_t c0_0 = vaddq_s32(vdupq_laneq_s32(cx, 0), span_0);
++            int32x4_t c1_0 = vaddq_s32(vdupq_laneq_s32(cx, 1), span_1);
++            int32x4_t c2_0 = vaddq_s32(vdupq_laneq_s32(cx, 2), span_2);
++            int32x4_t c_0 = vorrq_s32(vorrq_s32(c0_0, c1_0), c2_0);
++
++            int32x4_t c0_1 = vaddq_s32(c0_0, dcdy_0);
++            int32x4_t c1_1 = vaddq_s32(c1_0, dcdy_1);
++            int32x4_t c2_1 = vaddq_s32(c2_0, dcdy_2);
++            int32x4_t c_1 = vorrq_s32(vorrq_s32(c0_1, c1_1), c2_1);
++
++            int32x4_t c0_2 = vaddq_s32(c0_1, dcdy_0);
++            int32x4_t c1_2 = vaddq_s32(c1_1, dcdy_1);
++            int32x4_t c2_2 = vaddq_s32(c2_1, dcdy_2);
++            int32x4_t c_2 = vorrq_s32(vorrq_s32(c0_2, c1_2), c2_2);
++
++            int32x4_t c0_3 = vaddq_s32(c0_2, dcdy_0);
++            int32x4_t c1_3 = vaddq_s32(c1_2, dcdy_1);
++            int32x4_t c2_3 = vaddq_s32(c2_2, dcdy_2);
++            int32x4_t c_3 = vorrq_s32(vorrq_s32(c0_3, c1_3), c2_3);
++
++            unsigned mask = neon_signmask4(c_0, c_1, c_2, c_3);
++
++            out[nr].i = i;
++            out[nr].j = j;
++            out[nr].mask = mask;
++            if (mask != 0xffff)
++               nr++;
++         }
++         cx = vaddq_s32(cx, dcdx4);
++      }
++
++      c = vaddq_s32(c, dcdy4);
++   }
++
++   for (unsigned i = 0; i < nr; i++)
++      lp_rast_shade_quads_mask(task,
++                               &tri->inputs,
++                               x + 4 * out[i].j,
++                               y + 4 * out[i].i,
++                               0xffff & ~out[i].mask);
++}
++
++#undef NR_PLANES
++
++#elif defined(_ARCH_PWR8) && UTIL_ARCH_LITTLE_ENDIAN
+ 
+ #include <altivec.h>
+ #include "util/u_pwr8.h"
+@@ -711,7 +863,7 @@ lp_rast_triangle_32_3_16(struct lp_rasterizer_task *task,
+    lp_rast_triangle_32_3(task, arg2);
+ }
+ 
+-#endif /* _ARCH_PWR8 && UTIL_ARCH_LITTLE_ENDIAN */
++#endif /* AARCH64 NEON / _ARCH_PWR8 && UTIL_ARCH_LITTLE_ENDIAN */
+ 
+ void
+ lp_rast_triangle_32_4_16(struct lp_rasterizer_task *task,
+@@ -735,6 +887,9 @@ lp_rast_triangle_32_3_4(struct lp_rasterizer_task *task,
+ #if DETECT_ARCH_SSE
+ #define BUILD_MASKS(c, cdiff, dcdx, dcdy, omask, pmask) build_masks_sse((int)c, (int)cdiff, dcdx, dcdy, omask, pmask)
+ #define BUILD_MASK_LINEAR(c, dcdx, dcdy) build_mask_linear_sse((int)c, dcdx, dcdy)
++#elif DETECT_ARCH_AARCH64 && !defined(LP_NO_NEON)
++#define BUILD_MASKS(c, cdiff, dcdx, dcdy, omask, pmask) build_masks_neon((int)c, (int)cdiff, dcdx, dcdy, omask, pmask)
++#define BUILD_MASK_LINEAR(c, dcdx, dcdy) build_mask_linear_neon((int)c, dcdx, dcdy)
+ #elif (defined(_ARCH_PWR8) && UTIL_ARCH_LITTLE_ENDIAN)
+ #define BUILD_MASKS(c, cdiff, dcdx, dcdy, omask, pmask) build_masks_ppc((int)c, (int)cdiff, dcdx, dcdy, omask, pmask)
+ #define BUILD_MASK_LINEAR(c, dcdx, dcdy) build_mask_linear_ppc((int)c, dcdx, dcdy)
