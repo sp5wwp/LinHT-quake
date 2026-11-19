@@ -31,7 +31,7 @@ make -C pc            # PC viewer (needs the SDL2 runtime only)
 On the LinHT (stock image, as root):
 
 ```sh
-systemctl disable --now linht-gui-test linht-zmq-proxy   # free the CPU; the GUI also runs the M17 PTT app
+systemctl disable --now linht-gui-test linht-zmq-proxy   # free the CPU (the GUI also runs the M17 PTT app)
 systemd-run --unit=thermwatch /root/q3/bin/thermwatch.sh  # no thermal throttling on this SoC
 systemd-run --unit=gadget /root/q3/bin/linht-gadget.sh up # webcam+audio+network USB gadget,
 /root/q3/bin/linht-gadget.sh keep                        #   confirm within 180 s or it reverts
