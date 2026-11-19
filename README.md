@@ -5,6 +5,13 @@ software-rendered with Mesa llvmpipe on the i.MX93's two Cortex-A55 cores, video
 to a PC over USB (webcam + sound card + network gadget). ~19 fps at 320x240 in the
 OpenArena benchmark demo (stock llvmpipe setup: 9.3 fps).
 
+<p>
+<img src="pics/1.png" width="49%" alt="OpenArena on the LinHT, frag message, viewed in linht-view">
+<img src="pics/2.png" width="49%" alt="OpenArena on the LinHT, shotgun in a lit corridor, viewed in linht-view">
+</p>
+
+Rendered on the LinHT at 320x240, upscaled on the PC by `linht-view` (Lanczos + CAS).
+
 ## What's here
 
 | Path | |
