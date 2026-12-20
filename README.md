@@ -2,7 +2,7 @@
 
 Quake 3 (ioquake3 + OpenArena) on the [LinHT](https://wiki.m17foundation.org/index.php?title=LinHT) handheld:
 software-rendered with Mesa llvmpipe on the i.MX93's two Cortex-A55 cores, video/audio/input
-to a PC over USB (webcam + sound card + network gadget). ~29 fps at 320x240 in the
+to a PC over USB (webcam + sound card + network gadget). ~30 fps at 320x240 in the
 OpenArena benchmark demo (stock llvmpipe setup: 9.3 fps).
 
 <p>
@@ -19,7 +19,7 @@ Rendered on the LinHT at 320x240, upscaled on the PC by `linht-view` (Lanczos + 
 | `ioq3`, `mesa` | submodules, pinned (ioq3 `52088b9`, Mesa `25.2.8`) |
 | `patches/ioq3-linht.patch` | frame pipelining, zero-copy frame export, UDP input, sky-after-world, one-pass multi-stage shaders, faster bytecode interpreter, NEON vertex and sound code |
 | `patches/mesa-llvmpipe-neon-rast.patch` | NEON triangle rasterizer for llvmpipe on AArch64 |
-| `patches/mesa-llvmpipe-a55.patch` | llvmpipe on AArch64: state changes copy 1 KB, not 32, saturating NEON packs in the generated code, NEON triangle setup, cheaper shader calls |
+| `patches/mesa-llvmpipe-a55.patch` | llvmpipe on AArch64: state changes copy 1 KB, not 32, saturating NEON packs and NEON texel blending in the generated code, NEON triangle setup, cheaper shader calls |
 | `linht/` | runs on the LinHT: `linht-uvc` (webcam streamer), USB gadget, launcher, thermal watchdog, benchmark |
 | `pc/` | runs on the PC: `linht-view` (video window with GPU upscaling, keyboard/mouse), `play.sh` |
 | `build/` | Docker cross-build environment, and `mesa-profile.tar.xz`: what Mesa does in the benchmark demo, for GCC's profile-guided optimization |

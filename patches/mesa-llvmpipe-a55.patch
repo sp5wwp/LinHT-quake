@@ -169,7 +169,70 @@
  #include "util/u_cpu_detect.h"
  
  #include "lp_bld_type.h"
-@@ -2220,6 +2221,10 @@
+@@ -1244,6 +1245,48 @@
+ }
+ 
+ 
++#if DETECT_ARCH_AARCH64
++/**
++ * 16 x u8 lerp with prescaled weights, the same result as the generic code:
++ * v0 + ((x * (v1 - v0)) >> 8) is the high byte of v0 * 256 + x * v1 - x * v0,
++ * which never leaves 16 bits. Selected as shll, umlal, umlsl for each half and
++ * one uzp2, without unpacking x and v1.
++ */
++static LLVMValueRef
++lp_build_lerp_u8_neon(struct lp_build_context *bld,
++                      LLVMValueRef x,
++                      LLVMValueRef v0,
++                      LLVMValueRef v1)
++{
++   struct gallivm_state *gallivm = bld->gallivm;
++   LLVMBuilderRef builder = gallivm->builder;
++   LLVMTypeRef i16x8 = LLVMVectorType(LLVMInt16TypeInContext(gallivm->context), 8);
++   LLVMValueRef eight = lp_build_const_int_vec(gallivm, lp_type_uint_vec(16, 128), 8);
++   LLVMValueRef elems[16], acc[2];
++
++   for (unsigned h = 0; h < 2; h++) {
++      for (unsigned i = 0; i < 8; i++)
++         elems[i] = lp_build_const_int32(gallivm, h * 8 + i);
++      LLVMValueRef half = LLVMConstVector(elems, 8);
++      LLVMValueRef xh = LLVMBuildShuffleVector(builder, x, bld->undef, half, "");
++      LLVMValueRef a = LLVMBuildShuffleVector(builder, v0, bld->undef, half, "");
++      LLVMValueRef b = LLVMBuildShuffleVector(builder, v1, bld->undef, half, "");
++      LLVMValueRef xa = lp_build_intrinsic_binary(builder, "llvm.aarch64.neon.umull.v8i16", i16x8, xh, a);
++      LLVMValueRef xb = lp_build_intrinsic_binary(builder, "llvm.aarch64.neon.umull.v8i16", i16x8, xh, b);
++
++      acc[h] = LLVMBuildShl(builder, LLVMBuildZExt(builder, a, i16x8, ""), eight, "");
++      acc[h] = LLVMBuildAdd(builder, acc[h], xb, "");
++      acc[h] = LLVMBuildSub(builder, acc[h], xa, "");
++      acc[h] = LLVMBuildBitCast(builder, acc[h], bld->vec_type, "");
++   }
++
++   for (unsigned i = 0; i < 16; i++)
++      elems[i] = lp_build_const_int32(gallivm, 2 * i + 1);
++   return LLVMBuildShuffleVector(builder, acc[0], acc[1], LLVMConstVector(elems, 16), "");
++}
++#endif
++
++
+ /**
+  * Linear interpolation.
+  */
+@@ -1263,6 +1306,13 @@
+ 
+    assert(!(flags & LP_BLD_LERP_WIDE_NORMALIZED));
+ 
++#if DETECT_ARCH_AARCH64
++   if (type.norm && !type.sign && !type.floating && !type.fixed &&
++       type.width == 8 && type.length == 16 &&
++       (flags & LP_BLD_LERP_PRESCALED_WEIGHTS) && util_get_cpu_caps()->has_neon)
++      return lp_build_lerp_u8_neon(bld, x, v0, v1);
++#endif
++
+    if (type.norm) {
+       struct lp_type wide_type;
+       struct lp_build_context wide_bld;
+@@ -2220,6 +2270,10 @@
         (util_get_cpu_caps()->has_avx && type.width == 32 && type.length == 8)) {
        return lp_build_iround_nearest_sse2(bld, a);
     }
