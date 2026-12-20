@@ -1,7 +1,7 @@
 #!/bin/sh
 # Full timedemo benchmark with the q3.sh settings (no USB/audio needed).
 #   bench.sh [extra ioq3 args]   -> prints "frames seconds fps min/avg/max/sd ms"
-Q3=${Q3:-/root/q3}
+Q3=${Q3:-/home/q3}
 MESA=${MESA:-$Q3/mesa-neon}
 cd $Q3/a55 || exit 1
 env LD_LIBRARY_PATH=$MESA/lib:$Q3/mesa/lib __EGL_VENDOR_LIBRARY_FILENAMES=$MESA/50_mesa.json \

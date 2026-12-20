@@ -3,7 +3,7 @@
 # gadget, input <- linht-view (UDP on usb0).
 #   q3.sh start [extra ioq3 args...]   (runs as systemd unit "q3")
 #   q3.sh stop | status | log
-Q3=/root/q3
+Q3=/home/q3
 UNIT=q3
 # Mesa: our llvmpipe build (A55, NEON rasterizer patch) in $Q3/mesa-neon;
 # runtime libraries it needs (glvnd, LLVM 20, newer libstdc++) in $Q3/mesa/lib

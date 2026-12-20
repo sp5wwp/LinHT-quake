@@ -1,0 +1,1366 @@
+--- a/src/gallium/auxiliary/draw/draw_pipe_clip.c
++++ b/src/gallium/auxiliary/draw/draw_pipe_clip.c
+@@ -32,6 +32,11 @@
+  */
+ 
+ 
++#include "util/detect.h"
++#if DETECT_ARCH_AARCH64
++#include <arm_neon.h>
++#endif
++
+ #include "util/u_bitcast.h"
+ #include "util/u_memory.h"
+ #include "util/u_math.h"
+@@ -106,10 +111,17 @@
+             const float in[4],
+             const float out[4])
+ {
++#if DETECT_ARCH_AARCH64
++   /* Not fused, the same rounding as LINTERP with -std=c11 */
++   const float32x4_t vin = vld1q_f32(in);
++   const float32x4_t vout = vld1q_f32(out);
++   vst1q_f32(dst, vaddq_f32(vout, vmulq_n_f32(vsubq_f32(vin, vout), t)));
++#else
+    dst[0] = LINTERP(t, out[0], in[0]);
+    dst[1] = LINTERP(t, out[1], in[1]);
+    dst[2] = LINTERP(t, out[2], in[2]);
+    dst[3] = LINTERP(t, out[3], in[3]);
++#endif
+ }
+ 
+ 
+--- a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
++++ b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
+@@ -58,9 +58,22 @@
+ 
+    struct draw_llvm *llvm;
+    struct draw_llvm_variant *current_variant;
++
++   /* Shader stages whose buffers are up to date, bit = pipe_shader_type */
++   unsigned bound_stages;
+ };
+ 
+ 
++static unsigned
++active_stages(const struct draw_context *draw)
++{
++   return 1u << PIPE_SHADER_VERTEX |
++          (draw->tcs.tess_ctrl_shader ? 1u << PIPE_SHADER_TESS_CTRL : 0) |
++          (draw->tes.tess_eval_shader ? 1u << PIPE_SHADER_TESS_EVAL : 0) |
++          (draw->gs.geometry_shader ? 1u << PIPE_SHADER_GEOMETRY : 0);
++}
++
++
+ /** cast wrapper */
+ static inline struct llvm_middle_end *
+ llvm_middle_end(struct draw_pt_middle_end *middle)
+@@ -297,6 +310,9 @@
+    fpme->input_prim = in_prim;
+    fpme->opt = opt;
+ 
++   if (active_stages(draw) & ~fpme->bound_stages)
++      draw->pt.rebind_parameters = true;
++
+    draw_pt_post_vs_prepare(fpme->post_vs,
+                            draw->clip_xy,
+                            draw->clip_z,
+@@ -431,7 +447,13 @@
+    struct draw_llvm *llvm = fpme->llvm;
+    unsigned i;
+ 
++   fpme->bound_stages = active_stages(draw);
++
+    for (enum pipe_shader_type shader_type = PIPE_SHADER_VERTEX; shader_type <= PIPE_SHADER_GEOMETRY; shader_type++) {
++      /* llvm_middle_end_prepare() asks for a rebind when a stage is added */
++      if (!(fpme->bound_stages & (1u << shader_type)))
++         continue;
++
+       for (i = 0; i < ARRAY_SIZE(llvm->jit_resources[shader_type].constants); ++i) {
+          /*
+           * There could be a potential issue with rounding this up, as the
+--- a/src/gallium/auxiliary/draw/draw_pt_vsplit.c
++++ b/src/gallium/auxiliary/draw/draw_pt_vsplit.c
+@@ -182,6 +182,49 @@
+ }
+ 
+ 
++/**
++ * Same as vsplit_add_cache_uint32() for elements 0 to count - 1 without a
++ * bias, with the state in registers.  Returns how many elements were done,
++ * the caller has to do the rest.
++ */
++static inline unsigned
++vsplit_add_cache_run_uint32(struct vsplit_frontend *restrict vsplit,
++                            const uint32_t *restrict elts,
++                            unsigned start, unsigned first, unsigned count)
++{
++   const unsigned elt_max = vsplit->draw->pt.user.eltMax;
++   unsigned num_fetch = vsplit->cache.num_fetch_elts;
++   unsigned num_draw = vsplit->cache.num_draw_elts;
++   unsigned i;
++
++   if (start > elt_max || count > elt_max - start)
++      return first;
++
++   for (i = first; i < count; i++) {
++      const unsigned fetch = elts[start + i];
++      const unsigned hash = fetch % MAP_SIZE;
++      unsigned pos;
++
++      if (unlikely(fetch == DRAW_MAX_FETCH_IDX))
++         break;
++
++      if (vsplit->cache.fetches[hash] != fetch) {
++         vsplit->cache.fetches[hash] = fetch;
++         vsplit->cache.draws[hash] = num_fetch;
++         vsplit->fetch_elts[num_fetch] = fetch;
++         pos = num_fetch++;
++      } else {
++         pos = vsplit->cache.draws[hash];
++      }
++      vsplit->draw_elts[num_draw++] = pos;
++   }
++
++   vsplit->cache.num_fetch_elts = num_fetch;
++   vsplit->cache.num_draw_elts = num_draw;
++   return i;
++}
++
++
+ #define FUNC vsplit_run_linear
+ #include "draw_pt_vsplit_tmp.h"
+ 
+@@ -197,6 +240,7 @@
+ 
+ #define FUNC vsplit_run_uint32
+ #define ELT_TYPE uint32_t
++#define ADD_CACHE_RUN(vsplit, ib, start, first, count) vsplit_add_cache_run_uint32(vsplit, ib, start, first, count)
+ #define ADD_CACHE(vsplit, ib, start, fetch, bias) vsplit_add_cache_uint32(vsplit, ib, start, fetch, bias)
+ #include "draw_pt_vsplit_tmp.h"
+ 
+--- a/src/gallium/auxiliary/draw/draw_pt_vsplit_tmp.h
++++ b/src/gallium/auxiliary/draw/draw_pt_vsplit_tmp.h
+@@ -143,7 +143,11 @@
+       if (spoken)
+          ADD_CACHE(vsplit, ib, 0, ispoken, 0);
+ 
+-      for (unsigned i = spoken; i < icount; i++) {
++      unsigned i = spoken;
++#ifdef ADD_CACHE_RUN
++      i = ADD_CACHE_RUN(vsplit, ib, istart, i, icount);
++#endif
++      for (; i < icount; i++) {
+          ADD_CACHE(vsplit, ib, istart, i, 0);
+       }
+ 
+@@ -303,3 +307,4 @@
+ 
+ #undef ELT_TYPE
+ #undef ADD_CACHE
++#undef ADD_CACHE_RUN
+--- a/src/gallium/auxiliary/gallivm/lp_bld_arit.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_arit.c
+@@ -52,6 +52,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_debug.h"
+ #include "util/u_math.h"
++#include "util/detect_arch.h"
+ #include "util/u_cpu_detect.h"
+ 
+ #include "lp_bld_type.h"
+@@ -2220,6 +2221,10 @@
+        (util_get_cpu_caps()->has_avx && type.width == 32 && type.length == 8)) {
+       return lp_build_iround_nearest_sse2(bld, a);
+    }
++#if DETECT_ARCH_AARCH64
++   if (type.width == 32 && type.length == 4) /* round and convert in one */
++      return lp_build_intrinsic_unary(builder, "llvm.aarch64.neon.fcvtns.v4i32.v4f32", int_vec_type, a);
++#endif
+    if (arch_rounding_available(type)) {
+       res = lp_build_round_arch(bld, a, LP_BUILD_ROUND_NEAREST);
+    }
+--- a/src/gallium/auxiliary/gallivm/lp_bld_conv.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_conv.c
+@@ -64,6 +64,7 @@
+ #include "util/u_debug.h"
+ #include "util/u_math.h"
+ #include "util/half_float.h"
++#include "util/detect_arch.h"
+ #include "util/u_cpu_detect.h"
+ 
+ #include "lp_bld_type.h"
+@@ -503,7 +504,8 @@
+ 
+       /* Special case 4x4x32 --> 1x16x8 */
+       if (src_type.length == 4 &&
+-            (util_get_cpu_caps()->has_sse2 || util_get_cpu_caps()->has_altivec))
++            (util_get_cpu_caps()->has_sse2 || util_get_cpu_caps()->has_altivec ||
++             (DETECT_ARCH_AARCH64 && util_get_cpu_caps()->has_neon)))
+       {
+          num_dsts = (num_srcs + 3) / 4;
+          dst_type->length = num_srcs * 4 >= 16 ? 16 : num_srcs * 4;
+@@ -611,7 +613,8 @@
+        ((dst_type.length == 16 && 4 * num_dsts == num_srcs) ||
+         (num_dsts == 1 && dst_type.length * num_srcs == 16 && num_srcs != 3)) &&
+ 
+-       (util_get_cpu_caps()->has_sse2 || util_get_cpu_caps()->has_altivec))
++       (util_get_cpu_caps()->has_sse2 || util_get_cpu_caps()->has_altivec ||
++             (DETECT_ARCH_AARCH64 && util_get_cpu_caps()->has_neon)))
+    {
+       struct lp_build_context bld;
+       struct lp_type int16_type, int32_type;
+--- a/src/gallium/auxiliary/gallivm/lp_bld_pack.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_pack.c
+@@ -68,6 +68,7 @@
+ 
+ #include "util/u_debug.h"
+ #include "util/u_math.h"
++#include "util/detect_arch.h"
+ #include "util/u_cpu_detect.h"
+ #include "util/u_memory.h"
+ 
+@@ -691,6 +692,25 @@
+       }
+    }
+ 
++#if DETECT_ARCH_AARCH64
++   /* signed to signed or unsigned with saturation, as the SSE2 ones */
++   if (util_get_cpu_caps()->has_neon && src_type.width * src_type.length == 128 &&
++       (src_type.width == 32 || src_type.width == 16)) {
++      LLVMTypeRef half_type = LLVMVectorType(LLVMIntTypeInContext(gallivm->context, dst_type.width),
++                                             src_type.length);
++      const char *intrinsic = src_type.width == 32 ?
++         (dst_type.sign ? "llvm.aarch64.neon.sqxtn.v4i16" : "llvm.aarch64.neon.sqxtun.v4i16") :
++         (dst_type.sign ? "llvm.aarch64.neon.sqxtn.v8i8" : "llvm.aarch64.neon.sqxtun.v8i8");
++      LLVMValueRef elems[16];
++
++      lo = lp_build_intrinsic_unary(builder, intrinsic, half_type, lo);
++      hi = lp_build_intrinsic_unary(builder, intrinsic, half_type, hi);
++      for (unsigned i = 0; i < dst_type.length; i++)
++         elems[i] = lp_build_const_int32(gallivm, i);
++      return LLVMBuildShuffleVector(builder, lo, hi, LLVMConstVector(elems, dst_type.length), "");
++   }
++#endif
++
+    /* generic shuffle */
+    lo = LLVMBuildBitCast(builder, lo, dst_vec_type, "");
+    hi = LLVMBuildBitCast(builder, hi, dst_vec_type, "");
+@@ -798,6 +818,11 @@
+       src_type.sign &&
+       (src_type.width == 32 || src_type.width == 16))
+       clamp = false;
++#if DETECT_ARCH_AARCH64
++   if (util_get_cpu_caps()->has_neon && src_type.width * src_type.length == 128 &&
++       src_type.sign && (src_type.width == 32 || src_type.width == 16))
++      clamp = false;
++#endif
+ 
+    if(clamp) {
+       struct lp_build_context bld;
+--- a/src/gallium/auxiliary/translate/translate_generic.c
++++ b/src/gallium/auxiliary/translate/translate_generic.c
+@@ -728,6 +728,49 @@
+ 
+ 
+ 
++/**
++ * generic_run() for attributes that are all plain copies of 16 bytes, which
++ * is what the draw module uses to emit its vertices.
++ */
++static void UTIL_CDECL
++generic_run_copy16(struct translate *translate,
++                   unsigned start,
++                   unsigned count,
++                   unsigned start_instance,
++                   unsigned instance_id,
++                   void *output_buffer)
++{
++   struct translate_generic *tg = translate_generic(translate);
++   const unsigned nr = tg->nr_attrib;
++   const unsigned output_stride = tg->translate.key.output_stride;
++   struct {
++      const uint8_t *src;
++      uint8_t *dst;
++      ptrdiff_t stride;
++   } a[TRANSLATE_MAX_ATTRIBS];
++
++   if (start + count < start) {
++      generic_run(translate, start, count, start_instance, instance_id,
++                  output_buffer);
++      return;
++   }
++
++   for (unsigned j = 0; j < nr; j++) {
++      a[j].stride = tg->attrib[j].input_stride;
++      a[j].src = tg->attrib[j].input_ptr + a[j].stride * start;
++      a[j].dst = (uint8_t *)output_buffer + tg->attrib[j].output_offset;
++   }
++
++   for (unsigned i = 0; i < count; i++) {
++      for (unsigned j = 0; j < nr; j++) {
++         memcpy(a[j].dst, a[j].src, 16);
++         a[j].src += a[j].stride;
++         a[j].dst += output_stride;
++      }
++   }
++}
++
++
+ static void
+ generic_set_buffer(struct translate *translate,
+                    unsigned buf,
+@@ -843,6 +886,16 @@
+ 
+    tg->nr_attrib = key->nr_elements;
+ 
++   bool copy16 = true;
++   for (i = 0; i < key->nr_elements; i++) {
++      if (tg->attrib[i].type != TRANSLATE_ELEMENT_NORMAL ||
++          tg->attrib[i].instance_divisor ||
++          tg->attrib[i].copy_size != 16)
++         copy16 = false;
++   }
++   if (copy16)
++      tg->translate.run = generic_run_copy16;
++
+    return &tg->translate;
+ }
+ 
+--- a/src/gallium/drivers/llvmpipe/lp_rast.c
++++ b/src/gallium/drivers/llvmpipe/lp_rast.c
+@@ -251,6 +251,13 @@
+                } else {
+                   for (unsigned i = 0; i < height; i++) {
+                      uint32_t *row = (uint32_t *)dst;
++#if DETECT_ARCH_AARCH64
++                     /* The rows of a tile are too short for the hardware
++                      * prefetcher.  Reading past the buffer is harmless here.
++                      */
++                     for (unsigned j = 0; j < TILE_SIZE * 4; j += 64)
++                        __builtin_prefetch(dst + 2 * dst_stride + j, 1);
++#endif
+                      for (unsigned j = 0; j < width; j++) {
+                         uint32_t tmp = ~clear_mask & *row;
+                         *row++ = clear_value | tmp;
+@@ -317,6 +324,17 @@
+ 
+    const struct lp_fragment_shader_variant *variant = state->variant;
+ 
++#if DETECT_ARCH_AARCH64
++   struct lp_rast_quads q;
++   (void)scene;
++   (void)variant;
++   (void)tile_x;
++   (void)tile_y;
++   lp_rast_quads_begin(&q, task, inputs);
++   for (unsigned y = 0; y < task->height; y += 4)
++      for (unsigned x = 0; x < task->width; x += 4)
++         lp_rast_quads_shade(&q, RAST_WHOLE, x, y, q.full_mask);
++#else
+    unsigned view_index = inputs->view_index;
+    /* render the whole 64x64 tile in 4x4 chunks */
+    for (unsigned y = 0; y < task->height; y += 4){
+@@ -379,6 +397,7 @@
+          END_JIT_CALL();
+       }
+    }
++#endif
+ }
+ 
+ 
+@@ -935,6 +954,25 @@
+ }
+ 
+ 
++/* Type only, stops as soon as the bin is known to need the general path. */
++static unsigned
++bin_type(const struct cmd_bin *bin)
++{
++   unsigned andflags = ~0;
++
++   for (const struct cmd_block *block = bin->head; block; block = block->next) {
++      for (unsigned k = 0; k < block->count; k++) {
++         andflags &= rast_flags[block->cmd[k]];
++         if (andflags == TRI)
++            return andflags;
++      }
++   }
++
++   /* as in lp_bin_info */
++   return andflags & 0xff;
++}
++
++
+ static void
+ blit_rasterize_bin(struct lp_rasterizer_task *task,
+                    const struct cmd_bin *bin)
+@@ -959,6 +997,17 @@
+ 
+    for (const struct cmd_block *block = bin->head; block; block = block->next) {
+       for (unsigned k = 0; k < block->count; k++) {
++#if DETECT_ARCH_AARCH64
++         /* Fetch the data of the next command, usually a triangle with its
++          * coefficients and planes.  Another core wrote it, so it is not in
++          * the L1 cache.  A bad address does no harm.
++          */
++         if (k + 1 < block->count) {
++            const char *next = (const char *)block->arg[k + 1].triangle.tri;
++            for (unsigned i = 0; i < 4; i++)
++               __builtin_prefetch(next + i * 64);
++         }
++#endif
+          dispatch_tri[block->cmd[k]](task, block->arg[k]);
+       }
+    }
+@@ -989,17 +1038,17 @@
+ rasterize_bin(struct lp_rasterizer_task *task,
+               const struct cmd_bin *bin, int x, int y)
+ {
+-   struct lp_bin_info info = lp_characterize_bin(bin);
++   const unsigned type = bin_type(bin);
+ 
+    lp_rast_tile_begin(task, bin, x, y);
+ 
+    if (LP_DEBUG & DEBUG_NO_FASTPATH) {
+       debug_rasterize_bin(task, bin);
+-   } else if (info.type & LP_RAST_FLAGS_BLIT) {
++   } else if (type & LP_RAST_FLAGS_BLIT) {
+       blit_rasterize_bin(task, bin);
+    } else if (task->scene->permit_linear_rasterizer &&
+             !(LP_PERF & PERF_NO_RAST_LINEAR) &&
+-            (info.type & LP_RAST_FLAGS_RECT)) {
++            (type & LP_RAST_FLAGS_RECT)) {
+       lp_linear_rasterize_bin(task, bin);
+    } else {
+       tri_rasterize_bin(task, bin, x, y);
+--- a/src/gallium/drivers/llvmpipe/lp_rast_priv.h
++++ b/src/gallium/drivers/llvmpipe/lp_rast_priv.h
+@@ -293,6 +293,134 @@
+    }
+ }
+ 
++#if DETECT_ARCH_AARCH64
++/**
++ * Everything the shader calls of one command have in common.  Same arguments
++ * as lp_rast_shade_quads_all() and lp_rast_shade_quads_mask_sample(), but
++ * worked out once per command and not once per 4x4 block.
++ */
++struct lp_rast_quads
++{
++   struct lp_rasterizer_task *task;
++   const struct lp_rast_state *state;
++   const struct lp_rast_shader_inputs *inputs;
++   const void *a0, *dadx, *dady;
++   uint64_t full_mask;        /* all pixels of all samples */
++   uint64_t sample_rep;       /* mask * sample_rep = mask for all samples */
++   uint8_t *depth;            /* tile origin, NULL without z buffer */
++   unsigned depth_stride;
++   unsigned depth_sample_stride;
++   unsigned depth_bytes;
++   unsigned nr_cbufs;
++   unsigned width, height;
++   uint8_t *color[PIPE_MAX_COLOR_BUFS];   /* tile origin */
++   unsigned stride[PIPE_MAX_COLOR_BUFS];
++   unsigned sample_stride[PIPE_MAX_COLOR_BUFS];
++   unsigned bytes[PIPE_MAX_COLOR_BUFS];
++};
++
++static inline void
++lp_rast_quads_begin(struct lp_rast_quads *q,
++                    struct lp_rasterizer_task *task,
++                    const struct lp_rast_shader_inputs *inputs)
++{
++   const struct lp_scene *scene = task->scene;
++   const unsigned layer = inputs->layer + inputs->view_index;
++
++   q->task = task;
++   q->state = task->state;
++   q->inputs = inputs;
++   q->a0 = GET_A0(inputs);
++   q->dadx = GET_DADX(inputs);
++   q->dady = GET_DADY(inputs);
++   q->width = task->width;
++   q->height = task->height;
++
++   q->nr_cbufs = scene->fb.nr_cbufs;
++   for (unsigned i = 0; i < q->nr_cbufs; i++) {
++      if (scene->fb.cbufs[i].texture) {
++         q->stride[i] = scene->cbufs[i].stride;
++         q->sample_stride[i] = scene->cbufs[i].sample_stride;
++         q->bytes[i] = scene->cbufs[i].format_bytes;
++         q->color[i] = task->color_tiles[i] + layer * scene->cbufs[i].layer_stride;
++      } else {
++         q->stride[i] = 0;
++         q->sample_stride[i] = 0;
++         q->bytes[i] = 0;
++         q->color[i] = NULL;
++      }
++   }
++
++   if (scene->zsbuf.map) {
++      q->depth = task->depth_tile + layer * scene->zsbuf.layer_stride;
++      q->depth_stride = scene->zsbuf.stride;
++      q->depth_sample_stride = scene->zsbuf.sample_stride;
++      q->depth_bytes = scene->zsbuf.format_bytes;
++   } else {
++      q->depth = NULL;
++      q->depth_stride = 0;
++      q->depth_sample_stride = 0;
++      q->depth_bytes = 0;
++   }
++
++   uint64_t rep = 1;
++   for (unsigned i = 1; i < scene->fb_max_samples; i++)
++      rep |= (uint64_t)1 << (16 * i);
++   q->sample_rep = rep;
++   q->full_mask = rep * 0xffff;
++
++   /* Propagate non-interpolated raster state. */
++   task->thread_data.raster_state.viewport_index = inputs->viewport_index;
++   task->thread_data.raster_state.view_index = inputs->view_index;
++}
++
++/**
++ * Run the shader on one 4x4 block.
++ * \param px, py  location of the block inside the tile
++ */
++static ALWAYS_INLINE void
++lp_rast_quads_shade(const struct lp_rast_quads *q, unsigned func,
++                    unsigned px, unsigned py, uint64_t mask)
++{
++   /*
++    * The rasterizer may produce fragments outside our
++    * allocated 4x4 blocks hence need to filter them out here.
++    */
++   if (px >= q->width || py >= q->height)
++      return;
++
++   struct lp_rasterizer_task *task = q->task;
++   const struct lp_rast_state *state = q->state;
++   uint8_t *color[PIPE_MAX_COLOR_BUFS];
++   uint8_t *depth;
++
++   if (likely(q->nr_cbufs == 1)) {
++      /* bytes and stride are 0 for a missing buffer */
++      color[0] = q->color[0] + (px * q->bytes[0] + py * q->stride[0]);
++   } else {
++      for (unsigned i = 0; i < q->nr_cbufs; i++)
++         color[i] = q->color[i] + (px * q->bytes[i] + py * q->stride[i]);
++   }
++   depth = q->depth + (px * q->depth_bytes + py * q->depth_stride);
++
++   BEGIN_JIT_CALL(state, task);
++   state->variant->jit_function[func](&state->jit_context,
++                                      &state->jit_resources,
++                                      task->x + px, task->y + py,
++                                      q->inputs->frontfacing,
++                                      q->a0, q->dadx, q->dady,
++                                      color,
++                                      depth,
++                                      mask,
++                                      &task->thread_data,
++                                      (unsigned *)q->stride,
++                                      q->depth_stride,
++                                      (unsigned *)q->sample_stride,
++                                      q->depth_sample_stride);
++   END_JIT_CALL();
++}
++#endif /* DETECT_ARCH_AARCH64 */
++
+ void
+ lp_rast_triangle_1(struct lp_rasterizer_task *, const union lp_rast_cmd_arg);
+ 
+--- a/src/gallium/drivers/llvmpipe/lp_rast_tri.c
++++ b/src/gallium/drivers/llvmpipe/lp_rast_tri.c
+@@ -496,30 +496,59 @@
+  */
+ #include <arm_neon.h>
+ 
+-/* sign bits of 16 int32 lanes (4 rows of 4) -> 16-bit mask, row-major */
+-static inline unsigned
+-neon_signmask4(int32x4_t r0, int32x4_t r1, int32x4_t r2, int32x4_t r3)
++#define LP_NEON_RAST 1
++
++/* Put the sign bits of 2 x 16 int32 lanes (4 rows of 4) into two 16-bit
++ * masks, row-major.  Low half of the result = a, high half = b.
++ */
++static ALWAYS_INLINE uint32_t
++neon_signmask_2x16(const int32x4_t a[4], const int32x4_t b[4])
++{
++   static const uint8_t weights[16] = { 1, 2, 4, 8, 16, 32, 64, 128,
++                                        1, 2, 4, 8, 16, 32, 64, 128 };
++   const uint8x16_t w = vld1q_u8(weights);
++   /* keep the top byte of every lane */
++   int16x8_t a01 = vuzp2q_s16(vreinterpretq_s16_s32(a[0]), vreinterpretq_s16_s32(a[1]));
++   int16x8_t a23 = vuzp2q_s16(vreinterpretq_s16_s32(a[2]), vreinterpretq_s16_s32(a[3]));
++   int16x8_t b01 = vuzp2q_s16(vreinterpretq_s16_s32(b[0]), vreinterpretq_s16_s32(b[1]));
++   int16x8_t b23 = vuzp2q_s16(vreinterpretq_s16_s32(b[2]), vreinterpretq_s16_s32(b[3]));
++   int8x16_t a8 = vuzp2q_s8(vreinterpretq_s8_s16(a01), vreinterpretq_s8_s16(a23));
++   int8x16_t b8 = vuzp2q_s8(vreinterpretq_s8_s16(b01), vreinterpretq_s8_s16(b23));
++   uint8x16_t am = vandq_u8(vcltzq_s8(a8), w);
++   uint8x16_t bm = vandq_u8(vcltzq_s8(b8), w);
++   uint8x16_t t = vpaddq_u8(am, bm);
++   t = vpaddq_u8(t, t);
++   t = vpaddq_u8(t, t);
++   return vgetq_lane_u32(vreinterpretq_u32_u8(t), 0);
++}
++
++static ALWAYS_INLINE unsigned
++neon_signmask_16(const int32x4_t a[4])
+ {
+    static const uint8_t weights[16] = { 1, 2, 4, 8, 16, 32, 64, 128,
+                                         1, 2, 4, 8, 16, 32, 64, 128 };
+-   /* 0 / -1 per lane, then narrow 32 -> 16 -> 8 bits (exact for 0 / -1) */
+-   int16x8_t r01 = vcombine_s16(vmovn_s32(vshrq_n_s32(r0, 31)), vmovn_s32(vshrq_n_s32(r1, 31)));
+-   int16x8_t r23 = vcombine_s16(vmovn_s32(vshrq_n_s32(r2, 31)), vmovn_s32(vshrq_n_s32(r3, 31)));
+-   uint8x16_t b = vreinterpretq_u8_s8(vcombine_s8(vmovn_s16(r01), vmovn_s16(r23)));
+-   b = vandq_u8(b, vld1q_u8(weights));
+-   return (unsigned)vaddv_u8(vget_low_u8(b)) | ((unsigned)vaddv_u8(vget_high_u8(b)) << 8);
++   int16x8_t a01 = vuzp2q_s16(vreinterpretq_s16_s32(a[0]), vreinterpretq_s16_s32(a[1]));
++   int16x8_t a23 = vuzp2q_s16(vreinterpretq_s16_s32(a[2]), vreinterpretq_s16_s32(a[3]));
++   int8x16_t a8 = vuzp2q_s8(vreinterpretq_s8_s16(a01), vreinterpretq_s8_s16(a23));
++   uint8x16_t t = vandq_u8(vcltzq_s8(a8), vld1q_u8(weights));
++   t = vpaddq_u8(t, t);
++   t = vpaddq_u8(t, t);
++   t = vpaddq_u8(t, t);
++   return vgetq_lane_u16(vreinterpretq_u16_u8(t), 0);
+ }
+ 
++/* MSAA template below */
+ static inline unsigned
+ build_mask_linear_neon(int c, int dcdx, int dcdy)
+ {
+-   const int32_t init[4] = { 0, dcdx, dcdx * 2, dcdx * 3 };
++   const int32x4_t mul0123 = { 0, 1, 2, 3 };
+    int32x4_t xdcdy = vdupq_n_s32(dcdy);
+-   int32x4_t r0 = vaddq_s32(vdupq_n_s32(c), vld1q_s32(init));
+-   int32x4_t r1 = vaddq_s32(r0, xdcdy);
+-   int32x4_t r2 = vaddq_s32(r1, xdcdy);
+-   int32x4_t r3 = vaddq_s32(r2, xdcdy);
+-   return neon_signmask4(r0, r1, r2, r3);
++   int32x4_t r[4];
++   r[0] = vmlaq_n_s32(vdupq_n_s32(c), mul0123, dcdx);
++   r[1] = vaddq_s32(r[0], xdcdy);
++   r[2] = vaddq_s32(r[1], xdcdy);
++   r[3] = vaddq_s32(r[2], xdcdy);
++   return neon_signmask_16(r);
+ }
+ 
+ static inline void
+@@ -530,113 +559,327 @@
+                  unsigned *outmask,
+                  unsigned *partmask)
+ {
+-   const int32_t init[4] = { 0, dcdx, dcdx * 2, dcdx * 3 };
++   const int32x4_t mul0123 = { 0, 1, 2, 3 };
+    int32x4_t xdcdy = vdupq_n_s32(dcdy);
+-   int32x4_t r0 = vaddq_s32(vdupq_n_s32(c), vld1q_s32(init));
+-   int32x4_t r1 = vaddq_s32(r0, xdcdy);
+-   int32x4_t r2 = vaddq_s32(r1, xdcdy);
+-   int32x4_t r3 = vaddq_s32(r2, xdcdy);
+    int32x4_t cio4 = vdupq_n_s32(cdiff);
++   int32x4_t r[4], q[4];
++   r[0] = vmlaq_n_s32(vdupq_n_s32(c), mul0123, dcdx);
++   r[1] = vaddq_s32(r[0], xdcdy);
++   r[2] = vaddq_s32(r[1], xdcdy);
++   r[3] = vaddq_s32(r[2], xdcdy);
++   for (unsigned i = 0; i < 4; i++)
++      q[i] = vaddq_s32(r[i], cio4);
++
++   uint32_t m = neon_signmask_2x16(r, q);
++   *outmask |= m & 0xffff;
++   *partmask |= m >> 16;
++}
++
++/*
++ * Edge functions of one triangle.  All planes are evaluated together: the
++ * values are ORed and the sign bits are extracted once per block, not once
++ * per plane.
++ *
++ * c is (edge value - 1), so a pixel is inside when c >= 0.  With is64 all
++ * values are shifted right by FIXED_ORDER first, see the comments in
++ * lp_rast_tri_tmp.h why 32 bits are enough then.  Wrapping 32 bit
++ * arithmetic gives the same low 32 bits as the 64 bit C code.
++ */
++struct neon_edges {
++   int32x4_t s1[8][4];    /* offsets of the 4x4 pixels of a block */
++   int32x4_t s4[8][4];    /* offsets of the 4x4 blocks of a 16x16 block */
++   int32_t c[8];
++   int32_t eo[8];         /* trivial reject offset, one pixel */
++   int32_t ei[8];         /* trivial accept offset, one pixel */
++   int32_t delta[8];      /* (edge value) - (edge value - 1), 0 or 1 if is64 */
++};
++
++static ALWAYS_INLINE void
++neon_edge_setup(struct neon_edges *e, unsigned j,
++                const struct lp_rast_plane *plane,
++                int x, int y, bool is64)
++{
++   const int32x4_t mul0123 = { 0, 1, 2, 3 };
++   int32_t dx, dy, eo;
++
++   if (is64) {
++      const int64_t c = plane->c + IMUL64(plane->dcdy, y) - IMUL64(plane->dcdx, x);
++      e->c[j] = (int32_t)((c - 1) >> FIXED_ORDER);
++      e->delta[j] = (int32_t)((uint32_t)(c >> FIXED_ORDER) - (uint32_t)e->c[j]);
++      dx = -plane->dcdx >> FIXED_ORDER;
++      dy = plane->dcdy >> FIXED_ORDER;
++      eo = plane->eo >> FIXED_ORDER;
++   } else {
++      e->c[j] = (int32_t)((uint32_t)plane->c + (uint32_t)plane->dcdy * (uint32_t)y -
++                          (uint32_t)plane->dcdx * (uint32_t)x - 1u);
++      e->delta[j] = 1;
++      dx = -plane->dcdx;
++      dy = plane->dcdy;
++      eo = plane->eo;
++   }
++   e->eo[j] = eo;
++   e->ei[j] = (int32_t)((uint32_t)dy + (uint32_t)dx - (uint32_t)eo);
+ 
+-   *outmask |= neon_signmask4(r0, r1, r2, r3);
+-   *partmask |= neon_signmask4(vaddq_s32(r0, cio4), vaddq_s32(r1, cio4),
+-                               vaddq_s32(r2, cio4), vaddq_s32(r3, cio4));
++   int32x4_t vdy = vdupq_n_s32(dy);
++   int32x4_t r = vmulq_n_s32(mul0123, dx);
++   for (unsigned i = 0; i < 4; i++) {
++      e->s1[j][i] = r;
++      e->s4[j][i] = vshlq_n_s32(r, 2);
++      r = vaddq_s32(r, vdy);
++   }
+ }
+ 
+-#define NR_PLANES 3
++/* Mask of the covered pixels of the 4x4 block with the values c. */
++static ALWAYS_INLINE unsigned
++neon_block_mask_4(const struct neon_edges *e, const int32_t *c, unsigned n)
++{
++   int32x4_t acc[4];
++   int32x4_t v = vld1q_dup_s32(&c[0]);
++   for (unsigned i = 0; i < 4; i++)
++      acc[i] = vaddq_s32(v, e->s1[0][i]);
++   for (unsigned j = 1; j < n; j++) {
++      v = vld1q_dup_s32(&c[j]);
++      for (unsigned i = 0; i < 4; i++)
++         acc[i] = vorrq_s32(acc[i], vaddq_s32(v, e->s1[j][i]));
++   }
++   return 0xffff & ~neon_signmask_16(acc);
++}
+ 
+-void
+-lp_rast_triangle_32_3_16(struct lp_rasterizer_task *task,
+-                         const union lp_rast_cmd_arg arg)
++/* Reject mask (low half) and partial mask (high half) of 4x4 sub-blocks
++ * with size 4 (tile = false) or 16 (tile = true).
++ */
++static ALWAYS_INLINE uint32_t
++neon_block_masks(const struct neon_edges *e, const int32_t *c, unsigned n,
++                 bool tile)
++{
++   int32x4_t out[4], part[4];
++   const unsigned shift = tile ? 4 : 2;
++
++   for (unsigned j = 0; j < n; j++) {
++      int32x4_t vo = vdupq_n_s32((int32_t)((uint32_t)c[j] + (uint32_t)e->delta[j] +
++                                           ((uint32_t)e->eo[j] << shift)));
++      int32x4_t vp = vdupq_n_s32((int32_t)((uint32_t)c[j] +
++                                           ((uint32_t)e->ei[j] << shift)));
++      for (unsigned i = 0; i < 4; i++) {
++         int32x4_t s = e->s4[j][i];
++         if (tile)
++            s = vshlq_n_s32(s, 2);
++         int32x4_t o = vaddq_s32(vo, s);
++         int32x4_t p = vaddq_s32(vp, s);
++         out[i] = j ? vorrq_s32(out[i], o) : o;
++         part[i] = j ? vorrq_s32(part[i], p) : p;
++      }
++   }
++   return neon_signmask_2x16(out, part);
++}
++
++/* Value offset of sub-block i (0..15), in 4x4 pixel block units. */
++static ALWAYS_INLINE uint32_t
++neon_block_offset(const struct neon_edges *e, unsigned j, unsigned i)
+ {
+-   const struct lp_rast_triangle *tri = arg.triangle.tri;
+-   const struct lp_rast_plane *plane = GET_PLANES(tri);
+-   const int x = (arg.triangle.plane_mask & 0xff) + task->x;
+-   const int y = (arg.triangle.plane_mask >> 8) + task->y;
++   return (uint32_t)((const int32_t *)e->s4[j])[i];
++}
+ 
+-   struct { unsigned mask:16; unsigned i:8; unsigned j:8; } out[16];
+-   unsigned nr = 0;
++static ALWAYS_INLINE void
++neon_rast_block_16(const struct lp_rast_quads *q,
++                   const struct neon_edges *e, const int32_t *c,
++                   unsigned x, unsigned y, unsigned n)
++{
++   const uint32_t m = neon_block_masks(e, c, n, false);
++   unsigned outmask = m & 0xffff;
+ 
+-   /* lanes 0..2 = planes 0..2, lane 3 = unused zero plane */
+-   const int32_t cv[4]  = { (int32_t)plane[0].c, (int32_t)plane[1].c, (int32_t)plane[2].c, 0 };
+-   const int32_t dxv[4] = { plane[0].dcdx, plane[1].dcdx, plane[2].dcdx, 0 };
+-   const int32_t dyv[4] = { plane[0].dcdy, plane[1].dcdy, plane[2].dcdy, 0 };
+-   const int32_t eov[4] = { (int32_t)plane[0].eo, (int32_t)plane[1].eo, (int32_t)plane[2].eo, 0 };
+-
+-   int32x4_t c = vld1q_s32(cv);
+-   int32x4_t dcdx = vnegq_s32(vld1q_s32(dxv));   /* adjust dcdx */
+-   int32x4_t dcdy = vld1q_s32(dyv);
+-   int32x4_t rej4 = vshlq_n_s32(vld1q_s32(eov), 2);
+-
+-   c = vmlaq_s32(c, dcdx, vdupq_n_s32(x));
+-   c = vmlaq_s32(c, dcdy, vdupq_n_s32(y));
+-
+-   /* check the sign bit (< 0) instead of a less efficient <= 0 */
+-   c = vsubq_s32(c, vdupq_n_s32(1));
+-   rej4 = vaddq_s32(rej4, vdupq_n_s32(1));
++   if (outmask == 0xffff)
++      return;
+ 
+-   /* span_k = { 0, dcdx_k, 2 dcdx_k, 3 dcdx_k } */
+-   const int32x4_t mul0123 = { 0, 1, 2, 3 };
+-   int32x4_t span_0 = vmulq_s32(vdupq_laneq_s32(dcdx, 0), mul0123);
+-   int32x4_t span_1 = vmulq_s32(vdupq_laneq_s32(dcdx, 1), mul0123);
+-   int32x4_t span_2 = vmulq_s32(vdupq_laneq_s32(dcdx, 2), mul0123);
+-   int32x4_t dcdy_0 = vdupq_laneq_s32(dcdy, 0);
+-   int32x4_t dcdy_1 = vdupq_laneq_s32(dcdy, 1);
+-   int32x4_t dcdy_2 = vdupq_laneq_s32(dcdy, 2);
+-   int32x4_t dcdx4 = vshlq_n_s32(dcdx, 2);
+-   int32x4_t dcdy4 = vshlq_n_s32(dcdy, 2);
++   const unsigned partmask = m >> 16;
++   unsigned inmask = ~partmask & 0xffff;
++   unsigned partial_mask = partmask & ~outmask;
+ 
+-   for (unsigned i = 0; i < 4; i++) {
+-      int32x4_t cx = c;
++   while (partial_mask) {
++      const unsigned i = ffs(partial_mask) - 1;
++      int32_t cx[8];
++      partial_mask &= partial_mask - 1;
++      for (unsigned j = 0; j < n; j++)
++         cx[j] = (int32_t)((uint32_t)c[j] + neon_block_offset(e, j, i));
++      const unsigned mask = neon_block_mask_4(e, cx, n);
++      if (mask)
++         lp_rast_quads_shade(q, RAST_EDGE_TEST,
++                             x + (i & 3) * 4, y + (i >> 2) * 4, mask);
++   }
+ 
+-      for (unsigned j = 0; j < 4; j++) {
+-         int32x4_t c4rej = vaddq_s32(cx, rej4);
++   while (inmask) {
++      const unsigned i = ffs(inmask) - 1;
++      inmask &= inmask - 1;
++      lp_rast_quads_shade(q, RAST_WHOLE, x + (i & 3) * 4, y + (i >> 2) * 4,
++                          q->full_mask);
++   }
++}
+ 
+-         /* no plane trivially rejects this 4x4 block */
+-         if (vminvq_s32(c4rej) >= 0) {
+-            int32x4_t c0_0 = vaddq_s32(vdupq_laneq_s32(cx, 0), span_0);
+-            int32x4_t c1_0 = vaddq_s32(vdupq_laneq_s32(cx, 1), span_1);
+-            int32x4_t c2_0 = vaddq_s32(vdupq_laneq_s32(cx, 2), span_2);
+-            int32x4_t c_0 = vorrq_s32(vorrq_s32(c0_0, c1_0), c2_0);
+-
+-            int32x4_t c0_1 = vaddq_s32(c0_0, dcdy_0);
+-            int32x4_t c1_1 = vaddq_s32(c1_0, dcdy_1);
+-            int32x4_t c2_1 = vaddq_s32(c2_0, dcdy_2);
+-            int32x4_t c_1 = vorrq_s32(vorrq_s32(c0_1, c1_1), c2_1);
+-
+-            int32x4_t c0_2 = vaddq_s32(c0_1, dcdy_0);
+-            int32x4_t c1_2 = vaddq_s32(c1_1, dcdy_1);
+-            int32x4_t c2_2 = vaddq_s32(c2_1, dcdy_2);
+-            int32x4_t c_2 = vorrq_s32(vorrq_s32(c0_2, c1_2), c2_2);
+-
+-            int32x4_t c0_3 = vaddq_s32(c0_2, dcdy_0);
+-            int32x4_t c1_3 = vaddq_s32(c1_2, dcdy_1);
+-            int32x4_t c2_3 = vaddq_s32(c2_2, dcdy_2);
+-            int32x4_t c_3 = vorrq_s32(vorrq_s32(c0_3, c1_3), c2_3);
++/* Triangle in a tile, the planes to test are given by the plane mask. */
++static ALWAYS_INLINE void
++neon_rast_triangle(struct lp_rasterizer_task *task,
++                   const union lp_rast_cmd_arg arg, unsigned n, bool is64)
++{
++   const struct lp_rast_triangle *tri = arg.triangle.tri;
++   unsigned plane_mask = arg.triangle.plane_mask;
++   const struct lp_rast_plane *planes = GET_PLANES(tri);
++   struct neon_edges e;
++
++   if (tri->inputs.disable) {
++      /* This triangle was partially binned and has been disabled */
++      return;
++   }
+ 
+-            unsigned mask = neon_signmask4(c_0, c_1, c_2, c_3);
++   for (unsigned j = 0; j < n; j++) {
++      const unsigned i = ffs(plane_mask) - 1;
++      plane_mask &= plane_mask - 1;
++      neon_edge_setup(&e, j, &planes[i], task->x, task->y, is64);
++   }
+ 
+-            out[nr].i = i;
+-            out[nr].j = j;
+-            out[nr].mask = mask;
+-            if (mask != 0xffff)
+-               nr++;
+-         }
+-         cx = vaddq_s32(cx, dcdx4);
+-      }
++   const uint32_t m = neon_block_masks(&e, e.c, n, true);
++   const unsigned outmask = m & 0xffff;
++
++   if (outmask == 0xffff)
++      return;
+ 
+-      c = vaddq_s32(c, dcdy4);
++   const unsigned partmask = m >> 16;
++   unsigned inmask = ~partmask & 0xffff;
++   unsigned partial_mask = partmask & ~outmask;
++
++   struct lp_rast_quads q;
++   lp_rast_quads_begin(&q, task, &tri->inputs);
++
++   while (partial_mask) {
++      const unsigned i = ffs(partial_mask) - 1;
++      int32_t cx[8];
++      partial_mask &= partial_mask - 1;
++      for (unsigned j = 0; j < n; j++)
++         cx[j] = (int32_t)((uint32_t)e.c[j] + (neon_block_offset(&e, j, i) << 2));
++      neon_rast_block_16(&q, &e, cx, (i & 3) * 16, (i >> 2) * 16, n);
+    }
+ 
+-   for (unsigned i = 0; i < nr; i++)
+-      lp_rast_shade_quads_mask(task,
+-                               &tri->inputs,
+-                               x + 4 * out[i].j,
+-                               y + 4 * out[i].i,
+-                               0xffff & ~out[i].mask);
++   while (inmask) {
++      const unsigned i = ffs(inmask) - 1;
++      inmask &= inmask - 1;
++      for (unsigned iy = 0; iy < 16; iy += 4)
++         for (unsigned ix = 0; ix < 16; ix += 4)
++            lp_rast_quads_shade(&q, RAST_WHOLE, (i & 3) * 16 + ix,
++                                (i >> 2) * 16 + iy, q.full_mask);
++   }
+ }
+ 
+-#undef NR_PLANES
++#define NEON_TRIANGLE(N)                                                \
++void                                                                    \
++lp_rast_triangle_##N(struct lp_rasterizer_task *task,                   \
++                     const union lp_rast_cmd_arg arg)                   \
++{                                                                       \
++   neon_rast_triangle(task, arg, N, true);                              \
++}                                                                       \
++void                                                                    \
++lp_rast_triangle_32_##N(struct lp_rasterizer_task *task,                \
++                        const union lp_rast_cmd_arg arg)                \
++{                                                                       \
++   neon_rast_triangle(task, arg, N, false);                             \
++}
++
++NEON_TRIANGLE(1)
++NEON_TRIANGLE(2)
++NEON_TRIANGLE(3)
++NEON_TRIANGLE(4)
++NEON_TRIANGLE(5)
++NEON_TRIANGLE(6)
++NEON_TRIANGLE(7)
++NEON_TRIANGLE(8)
++
++/* Triangle in a 16x16 box inside the tile, all planes are tested. */
++static ALWAYS_INLINE void
++neon_rast_triangle_16(struct lp_rasterizer_task *task,
++                      const union lp_rast_cmd_arg arg, unsigned n)
++{
++   const struct lp_rast_triangle *tri = arg.triangle.tri;
++   const struct lp_rast_plane *planes = GET_PLANES(tri);
++   const unsigned px = arg.triangle.plane_mask & 0xff;
++   const unsigned py = arg.triangle.plane_mask >> 8;
++   struct neon_edges e;
++   int32x4_t out[4];
++
++   for (unsigned j = 0; j < n; j++) {
++      neon_edge_setup(&e, j, &planes[j], task->x + px, task->y + py, false);
++      int32x4_t vo = vdupq_n_s32((int32_t)((uint32_t)e.c[j] + 1u +
++                                           ((uint32_t)e.eo[j] << 2)));
++      for (unsigned i = 0; i < 4; i++) {
++         int32x4_t o = vaddq_s32(vo, e.s4[j][i]);
++         out[i] = j ? vorrq_s32(out[i], o) : o;
++      }
++   }
++
++   unsigned todo = 0xffff & ~neon_signmask_16(out);
++   if (!todo)
++      return;
++
++   struct lp_rast_quads q;
++   lp_rast_quads_begin(&q, task, &tri->inputs);
++
++   do {
++      const unsigned i = ffs(todo) - 1;
++      int32_t cx[8];
++      todo &= todo - 1;
++      for (unsigned j = 0; j < n; j++)
++         cx[j] = (int32_t)((uint32_t)e.c[j] + neon_block_offset(&e, j, i));
++      const unsigned mask = neon_block_mask_4(&e, cx, n);
++      if (mask)
++         lp_rast_quads_shade(&q, RAST_EDGE_TEST,
++                             px + (i & 3) * 4, py + (i >> 2) * 4,
++                             mask * q.sample_rep);
++   } while (todo);
++}
++
++void
++lp_rast_triangle_32_3_16(struct lp_rasterizer_task *task,
++                         const union lp_rast_cmd_arg arg)
++{
++   neon_rast_triangle_16(task, arg, 3);
++}
++
++void
++lp_rast_triangle_32_4_16(struct lp_rasterizer_task *task,
++                         const union lp_rast_cmd_arg arg)
++{
++   neon_rast_triangle_16(task, arg, 4);
++}
++
++/* Triangle in a single 4x4 block */
++void
++lp_rast_triangle_32_3_4(struct lp_rasterizer_task *task,
++                        const union lp_rast_cmd_arg arg)
++{
++   const struct lp_rast_triangle *tri = arg.triangle.tri;
++   const struct lp_rast_plane *plane = GET_PLANES(tri);
++   const unsigned px = arg.triangle.plane_mask & 0xff;
++   const unsigned py = arg.triangle.plane_mask >> 8;
++   const uint32_t x = task->x + px;
++   const uint32_t y = task->y + py;
++   const int32x4_t mul0123 = { 0, 1, 2, 3 };
++   int32x4_t acc[4];
++
++   for (unsigned j = 0; j < 3; j++) {
++      const uint32_t c = (uint32_t)plane[j].c + (uint32_t)plane[j].dcdy * y -
++                         (uint32_t)plane[j].dcdx * x - 1u;
++      int32x4_t dy = vdupq_n_s32(plane[j].dcdy);
++      int32x4_t r = vmlsq_n_s32(vdupq_n_s32((int32_t)c), mul0123, plane[j].dcdx);
++      for (unsigned i = 0; i < 4; i++) {
++         acc[i] = j ? vorrq_s32(acc[i], r) : r;
++         r = vaddq_s32(r, dy);
++      }
++   }
++
++   const unsigned mask = 0xffff & ~neon_signmask_16(acc);
++   if (mask) {
++      struct lp_rast_quads q;
++      lp_rast_quads_begin(&q, task, &tri->inputs);
++      lp_rast_quads_shade(&q, RAST_EDGE_TEST, px, py, mask * q.sample_rep);
++   }
++}
+ 
+ #elif defined(_ARCH_PWR8) && UTIL_ARCH_LITTLE_ENDIAN
+ 
+@@ -865,6 +1108,7 @@
+ 
+ #endif /* AARCH64 NEON / _ARCH_PWR8 && UTIL_ARCH_LITTLE_ENDIAN */
+ 
++#ifndef LP_NEON_RAST
+ void
+ lp_rast_triangle_32_4_16(struct lp_rasterizer_task *task,
+                          const union lp_rast_cmd_arg arg)
+@@ -881,6 +1125,7 @@
+ {
+    lp_rast_triangle_32_3_16(task, arg);
+ }
++#endif
+ 
+ #endif
+ 
+@@ -898,6 +1143,8 @@
+ #define BUILD_MASK_LINEAR(c, dcdx, dcdy) build_mask_linear(c, dcdx, dcdy)
+ #endif
+ 
++#ifndef LP_NEON_RAST
++
+ #define RASTER_64 1
+ 
+ #define TAG(x) x##_1
+@@ -974,6 +1221,8 @@
+ #define NR_PLANES 8
+ #include "lp_rast_tri_tmp.h"
+ 
++#endif /* !LP_NEON_RAST */
++
+ #define MULTISAMPLE 1
+ #define RASTER_64 1
+ 
+--- a/src/gallium/drivers/llvmpipe/lp_scene.c
++++ b/src/gallium/drivers/llvmpipe/lp_scene.c
+@@ -104,6 +104,11 @@
+    mtx_destroy(&scene->mutex);
+    free(scene->tiles);
+    assert(scene->data.head == &scene->data.first);
++   while (scene->data.unused) {
++      struct data_block *block = scene->data.unused;
++      scene->data.unused = block->next;
++      FREE(block);
++   }
+    slab_free_st(&scene->setup->scene_slab, scene);
+ }
+ 
+@@ -294,8 +299,15 @@
+ 
+       for (block = list->head; block; block = tmp) {
+          tmp = block->next;
+-         if (block != &list->first)
++         if (block == &list->first)
++            continue;
++         if (list->num_unused < LP_SCENE_MAX_UNUSED_BLOCKS) {
++            block->next = list->unused;
++            list->unused = block;
++            list->num_unused++;
++         } else {
+             FREE(block);
++         }
+       }
+ 
+       list->head = &list->first;
+@@ -347,9 +359,15 @@
+       scene->alloc_failed = true;
+       return NULL;
+    } else {
+-      struct data_block *block = MALLOC_STRUCT(data_block);
+-      if (!block)
+-         return NULL;
++      struct data_block *block = scene->data.unused;
++      if (block) {
++         scene->data.unused = block->next;
++         scene->data.num_unused--;
++      } else {
++         block = MALLOC_STRUCT(data_block);
++         if (!block)
++            return NULL;
++      }
+ 
+       scene->scene_size += sizeof *block;
+ 
+--- a/src/gallium/drivers/llvmpipe/lp_scene.h
++++ b/src/gallium/drivers/llvmpipe/lp_scene.h
+@@ -63,6 +63,10 @@
+  */
+ #define LP_SCENE_MAX_SIZE (36*1024*1024)
+ 
++/* Number of data blocks a scene keeps when it is reset (4 MB):
++ */
++#define LP_SCENE_MAX_UNUSED_BLOCKS 64
++
+ /* The maximum amount of texture storage referenced by a scene is
+  * clamped to this size:
+  */
+@@ -114,6 +118,9 @@
+ struct data_block_list {
+    struct data_block first;
+    struct data_block *head;
++   /* Blocks of the last scene, kept for the next one */
++   struct data_block *unused;
++   unsigned num_unused;
+ };
+ 
+ struct resource_ref;
+--- a/src/gallium/drivers/llvmpipe/lp_setup.c
++++ b/src/gallium/drivers/llvmpipe/lp_setup.c
+@@ -974,6 +974,71 @@
+ 
+ 
+ /**
++ * struct lp_jit_resources has 32 kB, mostly for 128 textures.  A shader can
++ * only read the slots that its variant key describes, so only these and the
++ * bound ones are compared and stored.  The other slots of a stored state
++ * are undefined.
++ */
++struct fs_state_slots {
++   unsigned textures, samplers, images;
++};
++
++
++static struct fs_state_slots
++used_fs_state_slots(const struct lp_setup_context *setup)
++{
++   const struct lp_fragment_shader_variant *variant = setup->fs.current.variant;
++   struct fs_state_slots n = {
++      PIPE_MAX_SHADER_SAMPLER_VIEWS, PIPE_MAX_SAMPLERS, PIPE_MAX_SHADER_IMAGES
++   };
++
++   if (variant) {
++      const struct lp_fragment_shader_variant_key *key = &variant->key;
++      const unsigned num = MAX3(key->nr_samplers, key->nr_sampler_views,
++                                setup->fs.current_tex_num);
++      n.textures = MIN2(num, PIPE_MAX_SHADER_SAMPLER_VIEWS);
++      n.samplers = MIN2(num, PIPE_MAX_SAMPLERS);
++      n.images = MIN2(key->nr_images, PIPE_MAX_SHADER_IMAGES);
++   }
++   return n;
++}
++
++
++static bool
++fs_state_equal(const struct lp_rast_state *a, const struct lp_rast_state *b,
++               const struct fs_state_slots *n)
++{
++   const struct lp_jit_resources *ra = &a->jit_resources;
++   const struct lp_jit_resources *rb = &b->jit_resources;
++
++   return a->variant == b->variant &&
++          !memcmp(&a->jit_context, &b->jit_context, sizeof a->jit_context) &&
++          !memcmp(ra->textures, rb->textures, n->textures * sizeof ra->textures[0]) &&
++          !memcmp(ra->samplers, rb->samplers, n->samplers * sizeof ra->samplers[0]) &&
++          !memcmp(ra->constants, rb->constants, sizeof ra->constants) &&
++          !memcmp(ra->ssbos, rb->ssbos, sizeof ra->ssbos) &&
++          !memcmp(ra->images, rb->images, n->images * sizeof ra->images[0]);
++}
++
++
++static void
++fs_state_copy(struct lp_rast_state *dst, const struct lp_rast_state *src,
++              const struct fs_state_slots *n)
++{
++   struct lp_jit_resources *rd = &dst->jit_resources;
++   const struct lp_jit_resources *rs = &src->jit_resources;
++
++   memcpy(&dst->jit_context, &src->jit_context, sizeof dst->jit_context);
++   memcpy(rd->constants, rs->constants, sizeof rd->constants);
++   memcpy(rd->ssbos, rs->ssbos, sizeof rd->ssbos);
++   memcpy(rd->textures, rs->textures, n->textures * sizeof rd->textures[0]);
++   memcpy(rd->samplers, rs->samplers, n->samplers * sizeof rd->samplers[0]);
++   memcpy(rd->images, rs->images, n->images * sizeof rd->images[0]);
++   dst->variant = src->variant;
++}
++
++
++/**
+  * Called by vbuf code when we're about to draw something.
+  *
+  * This function stores all dirty state in the current scene's display list
+@@ -1079,10 +1144,9 @@
+    }
+ 
+    if (setup->dirty & LP_SETUP_NEW_FS) {
++      const struct fs_state_slots slots = used_fs_state_slots(setup);
+       if (!setup->fs.stored ||
+-          memcmp(setup->fs.stored,
+-                 &setup->fs.current,
+-                 sizeof setup->fs.current) != 0) {
++          !fs_state_equal(setup->fs.stored, &setup->fs.current, &slots)) {
+          /* The fs state that's been stored in the scene is different from
+           * the new, current state.  So allocate a new lp_rast_state object
+           * and append it to the bin's setup data buffer.
+@@ -1094,14 +1158,7 @@
+             return false;
+          }
+ 
+-         memcpy(&stored->jit_context,
+-                &setup->fs.current.jit_context,
+-                sizeof setup->fs.current.jit_context);
+-         memcpy(&stored->jit_resources,
+-                &setup->fs.current.jit_resources,
+-                sizeof setup->fs.current.jit_resources);         
+-
+-         stored->variant = setup->fs.current.variant;
++         fs_state_copy(stored, &setup->fs.current, &slots);
+ 
+          if (!lp_scene_add_frag_shader_reference(scene,
+                                                  setup->fs.current.variant)) {
+--- a/src/gallium/drivers/llvmpipe/lp_setup_tri.c
++++ b/src/gallium/drivers/llvmpipe/lp_setup_tri.c
+@@ -40,6 +40,8 @@
+  https://gcc.gnu.org/bugzilla/show_bug.cgi?id=58241
+ */
+ #undef bool
++#elif DETECT_ARCH_AARCH64
++#include <arm_neon.h>
+ #endif
+ 
+ #include <stdbool.h>
+@@ -266,6 +268,58 @@
+ }
+ 
+ 
++#if DETECT_ARCH_AARCH64
++/**
++ * The three edge planes of a triangle, same values as the C code in
++ * do_triangle_ccw().
++ */
++static ALWAYS_INLINE void
++lp_setup_planes_neon(struct lp_rast_plane *plane,
++                     const int32_t *px, const int32_t *py,
++                     unsigned bottom_edge_rule)
++{
++   static const uint8_t next[16] = { 4, 5, 6, 7, 8, 9, 10, 11,
++                                     0, 1, 2, 3, 12, 13, 14, 15 };
++   const uint8x16_t idx = vld1q_u8(next);
++   const int32x4_t zero = vdupq_n_s32(0);
++   const int32x4_t x = vld1q_s32(px);
++   const int32x4_t y = vld1q_s32(py);
++
++   /* vertex i minus vertex i + 1 */
++   int32x4_t dcdx = vsubq_s32(y, vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(y), idx)));
++   int32x4_t dcdy = vsubq_s32(x, vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(x), idx)));
++
++   /* fill convention: -1 where c has to be incremented */
++   uint32x4_t edge = bottom_edge_rule ? vcltzq_s32(dcdy) : vcgtzq_s32(dcdy);
++   int32x4_t inc = vreinterpretq_s32_u32(vorrq_u32(vcltzq_s32(dcdx),
++                                                   vandq_u32(vceqzq_s32(dcdx), edge)));
++
++   int64x2_t c01 = vmull_s32(vget_low_s32(dcdx), vget_low_s32(x));
++   int64x2_t c2 = vmull_high_s32(dcdx, x);
++   c01 = vmlsl_s32(c01, vget_low_s32(dcdy), vget_low_s32(y));
++   c2 = vmlsl_high_s32(c2, dcdy, y);
++   c01 = vsubw_s32(c01, vget_low_s32(inc));
++   c2 = vsubw_high_s32(c2, inc);
++
++   /* Scale up to match c */
++   dcdx = vshlq_n_s32(dcdx, FIXED_ORDER);
++   dcdy = vshlq_n_s32(dcdy, FIXED_ORDER);
++
++   /* trivial reject offsets */
++   int32x4_t eo = vsubq_s32(vmaxq_s32(dcdy, zero), vminq_s32(dcdx, zero));
++
++   int64x2_t d01 = vreinterpretq_s64_s32(vzip1q_s32(dcdx, dcdy));
++   int64x2_t d2 = vreinterpretq_s64_s32(vzip2q_s32(dcdx, dcdy));
++   vst1q_s64((int64_t *)&plane[0].c, vzip1q_s64(c01, d01));
++   vst1q_s64((int64_t *)&plane[1].c, vzip2q_s64(c01, d01));
++   vst1q_s64((int64_t *)&plane[2].c, vzip1q_s64(c2, d2));
++   vst1q_lane_u32(&plane[0].eo, vreinterpretq_u32_s32(eo), 0);
++   vst1q_lane_u32(&plane[1].eo, vreinterpretq_u32_s32(eo), 1);
++   vst1q_lane_u32(&plane[2].eo, vreinterpretq_u32_s32(eo), 2);
++}
++#endif
++
++
+ /**
+  * Do basic setup for triangle rasterization and determine which
+  * framebuffer tiles are touched.  Put the triangle in the scene's
+@@ -665,6 +719,11 @@
+       STORE_PLANE(plane[2], p2);
+ #undef STORE_PLANE
+    } else
++#elif DETECT_ARCH_AARCH64
++   if (1) {
++      lp_setup_planes_neon(plane, position->x, position->y,
++                           setup->bottom_edge_rule);
++   } else
+ #endif
+    {
+       plane[0].dcdy = position->dx01;
+@@ -766,6 +825,8 @@
+           : "rm" (n)
+           : "cc");
+    return 1 << n;
++#elif DETECT_ARCH_AARCH64
++   return n ? 0x80000000u >> __builtin_clz(n) : 0;
+ #else
+    n |= (n >>  1);
+    n |= (n >>  2);

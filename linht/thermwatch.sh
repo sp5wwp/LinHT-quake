@@ -2,7 +2,7 @@
 # LinHT has no cooling device on its only thermal zone (passive trip 95 C does
 # nothing, critical 100 C powers off). Log CPU temperature every 2 s and pause
 # the game (SIGSTOP) at >= 85 C, resume at <= 75 C.
-LOG=${LOG:-/root/q3/temp.log}
+LOG=${LOG:-/home/q3/temp.log}
 P="ioquake3 cc1 cc1plus"
 paused=0
 while :; do

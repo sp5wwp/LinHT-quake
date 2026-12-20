@@ -1,8 +1,501 @@
-diff --git a/code/renderergl1/tr_backend.c b/code/renderergl1/tr_backend.c
-index ed06d14..0ab60b7 100644
+--- a/code/client/snd_mix.c
++++ b/code/client/snd_mix.c
+@@ -24,6 +24,11 @@
+ #include "client.h"
+ #include "snd_local.h"
+ 
++#if defined(__aarch64__) && !defined(__AARCH64EB__)
++#define S_NEON 1
++#include <arm_neon.h>
++#endif
++
+ static portable_samplepair_t paintbuffer[PAINTBUFFER_SIZE];
+ static int snd_vol;
+ 
+@@ -35,10 +40,20 @@
+ 
+ void S_WriteLinearBlastStereo16 (void)
+ {
+-	int		i;
++	int		i = 0;
+ 	int		val;
+ 
+-	for (i=0 ; i<snd_linear_count ; i+=2)
++#ifdef S_NEON
++	{
++		// shift and clamp in one instruction
++		const int	*p = snd_p;
++		short		*o = snd_out;
++		int			n = snd_linear_count;
++		for ( ; i + 8 <= n; i += 8 )
++			vst1q_s16( o + i, vqshrn_high_n_s32( vqshrn_n_s32( vld1q_s32( p + i ), 8 ), vld1q_s32( p + i + 4 ), 8 ) );
++	}
++#endif
++	for ( ; i<snd_linear_count ; i+=2)
+ 	{
+ 		val = snd_p[i]>>8;
+ 		if (val > 0x7fff)
+@@ -254,6 +269,33 @@
+ ===============================================================================
+ */
+ 
++#ifdef S_NEON
++// add n mono samples to the paint buffer, 32 bit products as in the scalar code
++static void S_MixMono( portable_samplepair_t *out, const short *in, int n, int leftvol, int rightvol )
++{
++	int			*o = &out->left;
++	int32x4_t	vol = vsetq_lane_s32( rightvol, vdupq_n_s32( leftvol ), 1 );
++
++	vol = vreinterpretq_s32_s64( vdupq_laneq_s64( vreinterpretq_s64_s32( vol ), 0 ) );
++	for ( ; n >= 8; n -= 8, in += 8, o += 16 ) {
++		int16x8_t	s = vld1q_s16( in );
++		int16x8_t	a = vzip1q_s16( s, s ), b = vzip2q_s16( s, s );
++		int32x4_t	p0 = vmulq_s32( vmovl_s16( vget_low_s16( a ) ), vol );
++		int32x4_t	p1 = vmulq_s32( vmovl_high_s16( a ), vol );
++		int32x4_t	p2 = vmulq_s32( vmovl_s16( vget_low_s16( b ) ), vol );
++		int32x4_t	p3 = vmulq_s32( vmovl_high_s16( b ), vol );
++		vst1q_s32( o, vsraq_n_s32( vld1q_s32( o ), p0, 8 ) );
++		vst1q_s32( o + 4, vsraq_n_s32( vld1q_s32( o + 4 ), p1, 8 ) );
++		vst1q_s32( o + 8, vsraq_n_s32( vld1q_s32( o + 8 ), p2, 8 ) );
++		vst1q_s32( o + 12, vsraq_n_s32( vld1q_s32( o + 12 ), p3, 8 ) );
++	}
++	for ( ; n > 0; n--, in++, o += 2 ) {
++		o[0] += ( *in * leftvol ) >> 8;
++		o[1] += ( *in * rightvol ) >> 8;
++	}
++}
++#endif
++
+ static void S_PaintChannelFrom16_scalar( channel_t *ch, const sfx_t *sc, int count, int sampleOffset, int bufferOffset ) {
+ 	int						data, aoff, boff;
+ 	int						leftvol, rightvol;
+@@ -294,6 +336,25 @@
+ 		leftvol = ch->leftvol*snd_vol;
+ 		rightvol = ch->rightvol*snd_vol;
+ 		samples = chunk->sndChunk;
++#ifdef S_NEON
++		if ( sc->soundChannels != 2 ) {
++			// one run per chunk, the next chunk is taken as soon as one is used up
++			for ( i = 0; i < count; ) {
++				int run = SND_CHUNK_SIZE - sampleOffset;
++				if ( run > count - i )
++					run = count - i;
++				S_MixMono( samp + i, samples + sampleOffset, run, leftvol, rightvol );
++				i += run;
++				sampleOffset += run;
++				if ( sampleOffset == SND_CHUNK_SIZE ) {
++					chunk = chunk->next;
++					samples = chunk->sndChunk;
++					sampleOffset = 0;
++				}
++			}
++			return;
++		}
++#endif
+ 		for ( i=0 ; i<count ; i++ ) {
+ 			data  = samples[sampleOffset++];
+ 			samp[i].left += (data * leftvol)>>8;
+--- a/code/qcommon/vm_interpreted.c
++++ b/code/qcommon/vm_interpreted.c
+@@ -22,6 +22,12 @@
+ #include "vm_local.h"
+ 
+ //#define	DEBUG_VM
++
++#if defined(__aarch64__) && !defined(__AARCH64EB__) && defined(__GNUC__) && !defined(DEBUG_VM)
++#define VM_THREADED
++static void VM_FuseOps( vm_t *vm );
++#endif
++
+ #ifdef DEBUG_VM
+ static char	*opnames[256] = {
+ 	"OP_UNDEF", 
+@@ -287,6 +293,9 @@
+ 		}
+ 
+ 	}
++#ifdef VM_THREADED
++	VM_FuseOps( vm );
++#endif
+ }
+ 
+ /*
+@@ -315,6 +324,367 @@
+ 
+ #define	DEBUGSTR va("%s%i", VM_Indent(vm), opStackOfs)
+ 
++#ifdef VM_THREADED
++/*
++==============
++LinHT: threaded interpreter for AArch64 (there is no bytecode compiler for it).
++
++Same results as the plain interpreter below: same VM memory, same order of system
++calls, every float operation rounded on its own. It is faster because each
++instruction jumps straight to the next one, the top of the opstack is kept in a
++register, and the most common sequences run as one step.
++
++VM_FuseOps only changes the opcode word of the first instruction of a sequence.
++The words after it stay as they were, so a jump into the middle still works.
++The opcode is read as a byte and all 256 have a target, the opstack index wraps
++at 8 bits: bad bytecode can do no more than with the plain interpreter.
++==============
++*/
++enum {
++	F_FIRST = 128,
++	F_LD = F_FIRST, F_LDLD, F_LLD, F_LDCA, F_LDCAD, F_LDS, F_LDG, F_LDA, F_LDD, F_LDM, F_LDCNE, F_LDCEQ,
++	F_LCS, F_LG, F_CD, F_CA, F_CAD, F_CAS, F_CS, F_CG, F_CNE, F_CEQ, F_CLTI, F_CLEI, F_CGTI, F_CGEI,
++	F_CCALL, F_CJUMP, F_AD, F_AS, F_DM, F_DS, F_DG, F_DD, F_MA, F_XS, F_DXS
++};
++
++// L = LOCAL, D = LOAD4, C = CONST, A = ADD, S = STORE4, G = ARG, M = MULF, X = LOAD1. Longest first
++static const struct { byte fused, n, op[5]; } vmFuse[] = {
++	{ F_LDCAD, 5, { OP_LOCAL, OP_LOAD4, OP_CONST, OP_ADD, OP_LOAD4 } },
++	{ F_LDCA, 4, { OP_LOCAL, OP_LOAD4, OP_CONST, OP_ADD } },
++	{ F_LDCNE, 4, { OP_LOCAL, OP_LOAD4, OP_CONST, OP_NE } },
++	{ F_LDCEQ, 4, { OP_LOCAL, OP_LOAD4, OP_CONST, OP_EQ } },
++	{ F_LDLD, 4, { OP_LOCAL, OP_LOAD4, OP_LOCAL, OP_LOAD4 } },
++	{ F_LDS, 3, { OP_LOCAL, OP_LOAD4, OP_STORE4 } },
++	{ F_LDG, 3, { OP_LOCAL, OP_LOAD4, OP_ARG } },
++	{ F_LDA, 3, { OP_LOCAL, OP_LOAD4, OP_ADD } },
++	{ F_LDD, 3, { OP_LOCAL, OP_LOAD4, OP_LOAD4 } },
++	{ F_LDM, 3, { OP_LOCAL, OP_LOAD4, OP_MULF } },
++	{ F_LLD, 3, { OP_LOCAL, OP_LOCAL, OP_LOAD4 } },
++	{ F_LCS, 3, { OP_LOCAL, OP_CONST, OP_STORE4 } },
++	{ F_CAD, 3, { OP_CONST, OP_ADD, OP_LOAD4 } },
++	{ F_CAS, 3, { OP_CONST, OP_ADD, OP_STORE4 } },
++	{ F_DXS, 3, { OP_LOAD4, OP_LOAD1, OP_SEX8 } },
++	{ F_LD, 2, { OP_LOCAL, OP_LOAD4 } },
++	{ F_LG, 2, { OP_LOCAL, OP_ARG } },
++	{ F_CD, 2, { OP_CONST, OP_LOAD4 } },
++	{ F_CA, 2, { OP_CONST, OP_ADD } },
++	{ F_CS, 2, { OP_CONST, OP_STORE4 } },
++	{ F_CG, 2, { OP_CONST, OP_ARG } },
++	{ F_CNE, 2, { OP_CONST, OP_NE } },
++	{ F_CEQ, 2, { OP_CONST, OP_EQ } },
++	{ F_CLTI, 2, { OP_CONST, OP_LTI } },
++	{ F_CLEI, 2, { OP_CONST, OP_LEI } },
++	{ F_CGTI, 2, { OP_CONST, OP_GTI } },
++	{ F_CGEI, 2, { OP_CONST, OP_GEI } },
++	{ F_CCALL, 2, { OP_CONST, OP_CALL } },
++	{ F_CJUMP, 2, { OP_CONST, OP_JUMP } },
++	{ F_AD, 2, { OP_ADD, OP_LOAD4 } },
++	{ F_AS, 2, { OP_ADD, OP_STORE4 } },
++	{ F_DM, 2, { OP_LOAD4, OP_MULF } },
++	{ F_DS, 2, { OP_LOAD4, OP_STORE4 } },
++	{ F_DG, 2, { OP_LOAD4, OP_ARG } },
++	{ F_DD, 2, { OP_LOAD4, OP_LOAD4 } },
++	{ F_MA, 2, { OP_MULF, OP_ADDF } },
++	{ F_XS, 2, { OP_LOAD1, OP_SEX8 } },
++};
++
++static void VM_FuseOps( vm_t *vm )
++{
++	int		*code = (int *)vm->codeBase;
++	int		i, j, k;
++
++	for ( i = 0; i < vm->instructionCount; i++ ) {
++		int *op = code + vm->instructionPointers[i];
++		if ( *op >= F_FIRST )
++			*op = OP_IGNORE;	// not an opcode, the plain interpreter skips it
++		for ( j = 0; j < ARRAY_LEN( vmFuse ); j++ ) {
++			if ( i + vmFuse[j].n > vm->instructionCount )
++				continue;
++			// the later instructions have not been changed yet
++			for ( k = 0; k < vmFuse[j].n; k++ )
++				if ( code[vm->instructionPointers[i + k]] != vmFuse[j].op[k] )
++					break;
++			if ( k == vmFuse[j].n ) {
++				*op = vmFuse[j].fused;
++				break;
++			}
++		}
++	}
++}
++
++static ID_INLINE float VM_F( int i ) { floatint_t t; t.i = i; return t.f; }
++static ID_INLINE int VM_I( float f ) { floatint_t t; t.f = f; return t.i; }
++// in assembly: never fused, and the operands never swapped (decides which of two NaNs comes out)
++static ID_INLINE float VM_FAdd( float a, float b ) { float r; __asm__( "fadd %s0, %s1, %s2" : "=w"( r ) : "w"( a ), "w"( b ) ); return r; }
++static ID_INLINE float VM_FMul( float a, float b ) { float r; __asm__( "fmul %s0, %s1, %s2" : "=w"( r ) : "w"( a ), "w"( b ) ); return r; }
++
++// not inlined, so that GCC keeps one jump per instruction and gives the loop all registers
++static __attribute__((noinline)) int VM_RunThreaded( vm_t *vm, int programStack, int *result )
++{
++	static const void *const target[256] = {
++		[0 ... 255] = &&op_ignore,
++#define T( o ) [OP_##o] = &&op_##o
++		T( BREAK ), T( ENTER ), T( LEAVE ), T( CALL ), T( PUSH ), T( POP ), T( CONST ), T( LOCAL ), T( JUMP ),
++		T( EQ ), T( NE ), T( LTI ), T( LEI ), T( GTI ), T( GEI ), T( LTU ), T( LEU ), T( GTU ), T( GEU ),
++		T( EQF ), T( NEF ), T( LTF ), T( LEF ), T( GTF ), T( GEF ),
++		T( LOAD1 ), T( LOAD2 ), T( LOAD4 ), T( STORE1 ), T( STORE2 ), T( STORE4 ), T( ARG ), T( BLOCK_COPY ),
++		T( SEX8 ), T( SEX16 ), T( NEGI ), T( ADD ), T( SUB ), T( DIVI ), T( DIVU ), T( MODI ), T( MODU ),
++		T( MULI ), T( MULU ), T( BAND ), T( BOR ), T( BXOR ), T( BCOM ), T( LSH ), T( RSHI ), T( RSHU ),
++		T( NEGF ), T( ADDF ), T( SUBF ), T( DIVF ), T( MULF ), T( CVIF ), T( CVFI ),
++#undef T
++#define T( o ) [F_##o] = &&f_##o
++		T( LD ), T( LDLD ), T( LLD ), T( LDCA ), T( LDCAD ), T( LDS ), T( LDG ), T( LDA ), T( LDD ), T( LDM ),
++		T( LDCNE ), T( LDCEQ ), T( LCS ), T( LG ), T( CD ), T( CA ), T( CAD ), T( CAS ), T( CS ), T( CG ),
++		T( CNE ), T( CEQ ), T( CLTI ), T( CLEI ), T( CGTI ), T( CGEI ), T( CCALL ), T( CJUMP ),
++		T( AD ), T( AS ), T( DM ), T( DS ), T( DG ), T( DD ), T( MA ), T( XS ), T( DXS )
++#undef T
++	};
++	int				stack[256];		// opstack without its top, which is in tos
++	size_t			sp = 0;			// index of the top
++	int				tos = 0xDEADBEEF;
++	byte			*const image = vm->dataBase;
++	const int		*const code = (int *)vm->codeBase;
++	const int		*pc = code;		// the current instruction
++	const unsigned	dataMask = vm->dataMask;
++
++	stack[0] = 0;
++
++#define NEXT			goto *target[*(const byte *)pc]
++#define STEP( n )		do { pc += ( n ); NEXT; } while ( 0 )
++#define PUSH( v )		do { int v_ = ( v ); stack[sp] = tos; sp = (uint8_t)( sp + 1 ); tos = v_; } while ( 0 )
++#define UNDER( n )		stack[(uint8_t)( sp - ( n ) )]
++#define DROP( n )		do { sp = (uint8_t)( sp - ( n ) ); tos = stack[sp]; } while ( 0 )
++#define M4( a )			( *(int *)&image[(unsigned)( a ) & dataMask] )
++#define LOCAL( n )		( programStack + pc[n] )
++#define BRANCH( c )		do { int a = UNDER( 1 ), b = tos; DROP( 2 ); pc = ( c ) ? code + pc[1] : pc + 2; NEXT; } while ( 0 )
++#define FBRANCH( o )	do { float a = VM_F( UNDER( 1 ) ), b = VM_F( tos ); DROP( 2 ); pc = ( a o b ) ? code + pc[1] : pc + 2; NEXT; } while ( 0 )
++#define BINARY( v )		do { int a = UNDER( 1 ), b = tos; sp = (uint8_t)( sp - 1 ); tos = ( v ); STEP( 1 ); } while ( 0 )
++#define FBINARY( o )	do { float a = VM_F( UNDER( 1 ) ), b = VM_F( tos ); sp = (uint8_t)( sp - 1 ); tos = VM_I( o ); STEP( 1 ); } while ( 0 )
++#define CBRANCH( o )	do { int a = tos, b = pc[1]; DROP( 1 ); pc = ( a o b ) ? code + pc[3] : pc + 4; NEXT; } while ( 0 )
++
++	NEXT;
++
++op_BREAK:
++	vm->breakCount++;
++op_ignore:
++	STEP( 1 );
++
++op_CONST:	PUSH( pc[1] ); STEP( 2 );
++op_LOCAL:	PUSH( LOCAL( 1 ) ); STEP( 2 );
++op_LOAD4:	tos = M4( tos ); STEP( 1 );
++op_LOAD2:	tos = *(unsigned short *)&image[(unsigned)tos & dataMask]; STEP( 1 );
++op_LOAD1:	tos = image[(unsigned)tos & dataMask]; STEP( 1 );
++op_STORE4:	M4( UNDER( 1 ) ) = tos; DROP( 2 ); STEP( 1 );
++op_STORE2:	*(short *)&image[(unsigned)UNDER( 1 ) & dataMask] = tos; DROP( 2 ); STEP( 1 );
++op_STORE1:	image[(unsigned)UNDER( 1 ) & dataMask] = tos; DROP( 2 ); STEP( 1 );
++op_ARG:		M4( LOCAL( 1 ) ) = tos; DROP( 1 ); STEP( 2 );
++
++op_BLOCK_COPY:
++	VM_BlockCopy( UNDER( 1 ), tos, pc[1] );
++	DROP( 2 );
++	STEP( 2 );
++
++f_CCALL:
++	PUSH( pc[1] );
++	pc += 2;
++op_CALL:
++	pc++;
++	*(int *)&image[programStack] = pc - code;	// the return address
++	if ( tos < 0 ) {
++		// system call, saves the stack to allow recursive VM entry
++		intptr_t	argarr[MAX_VMSYSCALL_ARGS];
++		int			*args = (int *)&image[programStack];
++		int			i;
++
++		vm->programStack = programStack - 4;
++		args[1] = -1 - tos;
++		for ( i = 0; i < ARRAY_LEN( argarr ); i++ )
++			argarr[i] = args[i + 1];
++		tos = vm->systemCall( argarr );
++		pc = code + *(int *)&image[programStack];
++		NEXT;
++	}
++	if ( (unsigned)tos >= vm->instructionCount ) {
++		Com_Error( ERR_DROP, "VM program counter out of range in OP_CALL" );
++		return 0;
++	}
++	pc = code + vm->instructionPointers[tos];
++	DROP( 1 );
++	NEXT;
++
++op_PUSH:	stack[sp] = tos; sp = (uint8_t)( sp + 1 ); tos = stack[sp]; STEP( 1 );
++op_POP:		DROP( 1 ); STEP( 1 );
++op_ENTER:	programStack -= pc[1]; STEP( 2 );
++
++op_LEAVE:
++	programStack += pc[1];
++	{
++		int to = *(int *)&image[programStack];
++		if ( (unsigned)to >= vm->codeLength ) {
++			if ( to == -1 )
++				goto done;
++			Com_Error( ERR_DROP, "VM program counter out of range in OP_LEAVE" );
++			return 0;
++		}
++		pc = code + to;
++	}
++	NEXT;
++
++f_CJUMP:
++	PUSH( pc[1] );
++op_JUMP:
++	if ( (unsigned)tos >= vm->instructionCount ) {
++		Com_Error( ERR_DROP, "VM program counter out of range in OP_JUMP" );
++		return 0;
++	}
++	pc = code + vm->instructionPointers[tos];
++	DROP( 1 );
++	NEXT;
++
++op_EQ:		BRANCH( a == b );
++op_NE:		BRANCH( a != b );
++op_LTI:		BRANCH( a < b );
++op_LEI:		BRANCH( a <= b );
++op_GTI:		BRANCH( a > b );
++op_GEI:		BRANCH( a >= b );
++op_LTU:		BRANCH( (unsigned)a < (unsigned)b );
++op_LEU:		BRANCH( (unsigned)a <= (unsigned)b );
++op_GTU:		BRANCH( (unsigned)a > (unsigned)b );
++op_GEU:		BRANCH( (unsigned)a >= (unsigned)b );
++op_EQF:		FBRANCH( == );
++op_NEF:		FBRANCH( != );
++op_LTF:		FBRANCH( < );
++op_LEF:		FBRANCH( <= );
++op_GTF:		FBRANCH( > );
++op_GEF:		FBRANCH( >= );
++
++op_NEGI:	tos = -(unsigned)tos; STEP( 1 );
++op_ADD:		BINARY( (unsigned)a + b );
++op_SUB:		BINARY( (unsigned)a - b );
++op_DIVI:	BINARY( a / b );
++op_DIVU:	BINARY( (unsigned)a / (unsigned)b );
++op_MODI:	BINARY( a % b );
++op_MODU:	BINARY( (unsigned)a % (unsigned)b );
++op_MULI:
++op_MULU:	BINARY( (unsigned)a * (unsigned)b );
++op_BAND:	BINARY( a & b );
++op_BOR:		BINARY( a | b );
++op_BXOR:	BINARY( a ^ b );
++op_BCOM:	tos = ~tos; STEP( 1 );
++op_LSH:		BINARY( (unsigned)a << ( b & 31 ) );
++op_RSHI:	BINARY( a >> ( b & 31 ) );
++op_RSHU:	BINARY( (unsigned)a >> ( b & 31 ) );
++
++op_NEGF:	tos = VM_I( -VM_F( tos ) ); STEP( 1 );
++op_ADDF:	FBINARY( VM_FAdd( a, b ) );
++op_SUBF:	FBINARY( a - b );
++op_DIVF:	FBINARY( a / b );
++op_MULF:	FBINARY( VM_FMul( a, b ) );
++op_CVIF:	tos = VM_I( (float)tos ); STEP( 1 );
++op_CVFI:	tos = Q_ftol( VM_F( tos ) ); STEP( 1 );
++op_SEX8:	tos = (signed char)tos; STEP( 1 );
++op_SEX16:	tos = (short)tos; STEP( 1 );
++
++	// sequences. Word offsets: LOCAL, CONST, ARG and branches have 2 words, all others 1
++f_LD:		PUSH( M4( LOCAL( 1 ) ) ); STEP( 3 );
++f_LDLD:
++	{
++		int a = M4( LOCAL( 1 ) ), b = M4( LOCAL( 4 ) );
++		stack[sp] = tos;
++		stack[(uint8_t)( sp + 1 )] = a;
++		sp = (uint8_t)( sp + 2 );
++		tos = b;
++		STEP( 6 );
++	}
++f_LLD:
++	{
++		int a = LOCAL( 1 ), b = M4( LOCAL( 3 ) );
++		stack[sp] = tos;
++		stack[(uint8_t)( sp + 1 )] = a;
++		sp = (uint8_t)( sp + 2 );
++		tos = b;
++		STEP( 5 );
++	}
++f_LDCA:		PUSH( (unsigned)M4( LOCAL( 1 ) ) + pc[4] ); STEP( 6 );
++f_LDCAD:	PUSH( M4( (unsigned)M4( LOCAL( 1 ) ) + pc[4] ) ); STEP( 7 );
++f_LDS:		M4( tos ) = M4( LOCAL( 1 ) ); DROP( 1 ); STEP( 4 );
++f_LDG:		M4( LOCAL( 4 ) ) = M4( LOCAL( 1 ) ); STEP( 5 );
++f_LDA:		tos = (unsigned)tos + M4( LOCAL( 1 ) ); STEP( 4 );
++f_LDD:		PUSH( M4( M4( LOCAL( 1 ) ) ) ); STEP( 4 );
++f_LDM:		tos = VM_I( VM_FMul( VM_F( tos ), *(float *)&M4( LOCAL( 1 ) ) ) ); STEP( 4 );
++f_LDCNE:	pc = M4( LOCAL( 1 ) ) != pc[4] ? code + pc[6] : pc + 7; NEXT;
++f_LDCEQ:	pc = M4( LOCAL( 1 ) ) == pc[4] ? code + pc[6] : pc + 7; NEXT;
++f_LCS:		M4( LOCAL( 1 ) ) = pc[3]; STEP( 5 );
++f_LG:		M4( LOCAL( 3 ) ) = LOCAL( 1 ); STEP( 4 );
++f_CD:		PUSH( M4( pc[1] ) ); STEP( 3 );
++f_CA:		tos = (unsigned)tos + pc[1]; STEP( 3 );
++f_CAD:		tos = M4( (unsigned)tos + pc[1] ); STEP( 4 );
++f_CAS:		M4( UNDER( 1 ) ) = (unsigned)tos + pc[1]; DROP( 2 ); STEP( 4 );
++f_CS:		M4( tos ) = pc[1]; DROP( 1 ); STEP( 3 );
++f_CG:		M4( LOCAL( 3 ) ) = pc[1]; STEP( 4 );
++f_CNE:		CBRANCH( != );
++f_CEQ:		CBRANCH( == );
++f_CLTI:		CBRANCH( < );
++f_CLEI:		CBRANCH( <= );
++f_CGTI:		CBRANCH( > );
++f_CGEI:		CBRANCH( >= );
++f_AD:		tos = M4( (unsigned)UNDER( 1 ) + tos ); sp = (uint8_t)( sp - 1 ); STEP( 2 );
++f_AS:		M4( UNDER( 2 ) ) = (unsigned)UNDER( 1 ) + tos; DROP( 3 ); STEP( 2 );
++f_DM:		tos = VM_I( VM_FMul( VM_F( UNDER( 1 ) ), *(float *)&M4( tos ) ) ); sp = (uint8_t)( sp - 1 ); STEP( 2 );
++f_DS:		M4( UNDER( 1 ) ) = M4( tos ); DROP( 2 ); STEP( 2 );
++f_DG:		M4( LOCAL( 2 ) ) = M4( tos ); DROP( 1 ); STEP( 3 );
++f_DD:		tos = M4( M4( tos ) ); STEP( 2 );
++f_MA:
++	{	// two roundings, as two instructions would do
++		float p = VM_FMul( VM_F( UNDER( 1 ) ), VM_F( tos ) );
++		tos = VM_I( VM_FAdd( VM_F( UNDER( 2 ) ), p ) );
++		sp = (uint8_t)( sp - 2 );
++		STEP( 2 );
++	}
++f_XS:		tos = (signed char)image[(unsigned)tos & dataMask]; STEP( 2 );
++f_DXS:		tos = (signed char)image[(unsigned)M4( tos ) & dataMask]; STEP( 3 );
++
++done:
++	if ( sp != 1 || stack[0] != 0xDEADBEEF )
++		Com_Error( ERR_DROP, "Interpreter error: opStack[0] = %X, opStackOfs = %d", stack[0], (int)sp );
++	*result = tos;
++	return 1;
++#undef NEXT
++#undef STEP
++#undef PUSH
++#undef UNDER
++#undef DROP
++#undef M4
++#undef LOCAL
++#undef BRANCH
++#undef FBRANCH
++#undef BINARY
++#undef FBINARY
++#undef CBRANCH
++}
++
++int	VM_CallInterpreted( vm_t *vm, int *args )
++{
++	byte	*image = vm->dataBase;
++	int		stackOnEntry = vm->programStack;	// we might be called recursively
++	int		programStack = stackOnEntry - ( 8 + 4 * MAX_VMMAIN_ARGS );
++	int		arg, r;
++
++	vm->currentlyInterpreting = qtrue;
++	for ( arg = 0; arg < MAX_VMMAIN_ARGS; arg++ )
++		*(int *)&image[programStack + 8 + arg * 4] = args[arg];
++	*(int *)&image[programStack + 4] = 0;	// return stack
++	*(int *)&image[programStack] = -1;		// will terminate the loop on return
++
++	if ( !VM_RunThreaded( vm, programStack, &r ) )
++		return 0;
++
++	vm->currentlyInterpreting = qfalse;
++	vm->programStack = stackOnEntry;
++	return r;
++}
++
++#else
+ int	VM_CallInterpreted( vm_t *vm, int *args ) {
+ 	byte		stack[OPSTACK_SIZE + 15];
+ 	int		*opStack;
+@@ -899,3 +1269,4 @@
+ 	// return the result
+ 	return opStack[opStackOfs];
+ }
++#endif
 --- a/code/renderergl1/tr_backend.c
 +++ b/code/renderergl1/tr_backend.c
-@@ -1051,6 +1051,7 @@ RB_SwapBuffers
+@@ -1051,6 +1051,7 @@
  
  =============
  */
@@ -10,7 +503,7 @@ index ed06d14..0ab60b7 100644
  const void	*RB_SwapBuffers( const void *data ) {
  	const swapBuffersCommand_t	*cmd;
  
-@@ -1085,6 +1086,8 @@ const void	*RB_SwapBuffers( const void *data ) {
+@@ -1085,6 +1086,8 @@
  	}
  
  
@@ -19,11 +512,9 @@ index ed06d14..0ab60b7 100644
  	if ( !glState.finishCalled ) {
  		qglFinish();
  	}
-diff --git a/code/renderergl1/tr_init.c b/code/renderergl1/tr_init.c
-index b2bc990..87e8588 100644
 --- a/code/renderergl1/tr_init.c
 +++ b/code/renderergl1/tr_init.c
-@@ -67,6 +67,10 @@ cvar_t	*r_greyscale;
+@@ -67,6 +67,10 @@
  
  cvar_t	*r_ignorehwgamma;
  cvar_t	*r_measureOverdraw;
@@ -34,7 +525,7 @@ index b2bc990..87e8588 100644
  
  cvar_t	*r_inGameVideo;
  cvar_t	*r_fastsky;
-@@ -1120,7 +1124,11 @@ void R_Register( void )
+@@ -1120,7 +1124,11 @@
  
  	r_skipBackEnd = ri.Cvar_Get ("r_skipBackEnd", "0", CVAR_CHEAT);
  
@@ -47,7 +538,7 @@ index b2bc990..87e8588 100644
  	r_lodscale = ri.Cvar_Get( "r_lodscale", "5", CVAR_CHEAT );
  	r_norefresh = ri.Cvar_Get ("r_norefresh", "0", CVAR_CHEAT);
  	r_drawentities = ri.Cvar_Get ("r_drawentities", "1", CVAR_CHEAT );
-@@ -1128,7 +1136,7 @@ void R_Register( void )
+@@ -1128,7 +1136,7 @@
  	r_nocull = ri.Cvar_Get ("r_nocull", "0", CVAR_CHEAT);
  	r_novis = ri.Cvar_Get ("r_novis", "0", CVAR_CHEAT);
  	r_showcluster = ri.Cvar_Get ("r_showcluster", "0", CVAR_CHEAT);
@@ -56,7 +547,18 @@ index b2bc990..87e8588 100644
  	r_verbose = ri.Cvar_Get( "r_verbose", "0", CVAR_CHEAT );
  	r_logFile = ri.Cvar_Get( "r_logFile", "0", CVAR_CHEAT );
  	r_debugSurface = ri.Cvar_Get ("r_debugSurface", "0", CVAR_CHEAT);
-@@ -1266,6 +1274,7 @@ void R_Init( void ) {
+@@ -1219,6 +1227,10 @@
+ 		}
+ 	}
+ 
++#if defined(__aarch64__) && !defined(__AARCH64EB__)
++	R_InitLatLng();	// LinHT: tr_surface.c
++#endif
++
+ 	R_InitFogTable();
+ 
+ 	R_NoiseInit();
+@@ -1266,6 +1278,7 @@
  RE_Shutdown
  ===============
  */
@@ -64,7 +566,7 @@ index b2bc990..87e8588 100644
  void RE_Shutdown( qboolean destroyWindow ) {	
  
  	ri.Printf( PRINT_ALL, "RE_Shutdown( %i )\n", destroyWindow );
-@@ -1290,6 +1299,7 @@ void RE_Shutdown( qboolean destroyWindow ) {
+@@ -1290,6 +1303,7 @@
  
  	// shut down platform specific OpenGL stuff
  	if ( destroyWindow ) {
@@ -72,11 +574,9 @@ index b2bc990..87e8588 100644
  		GLimp_Shutdown();
  
  		Com_Memset( &glConfig, 0, sizeof( glConfig ) );
-diff --git a/code/renderergl1/tr_local.h b/code/renderergl1/tr_local.h
-index 678f7b4..1454fa1 100644
 --- a/code/renderergl1/tr_local.h
 +++ b/code/renderergl1/tr_local.h
-@@ -998,6 +998,10 @@ extern cvar_t	*r_zproj;				// z distance of projection plane
+@@ -998,6 +998,10 @@
  extern cvar_t	*r_stereoSeparation;			// separation of cameras for stereo rendering
  
  extern cvar_t	*r_measureOverdraw;		// enables stencil buffer overdraw measurement
@@ -87,11 +587,17 @@ index 678f7b4..1454fa1 100644
  
  extern cvar_t	*r_lodbias;				// push/pull LOD transitions
  extern cvar_t	*r_lodscale;
-diff --git a/code/renderergl1/tr_main.c b/code/renderergl1/tr_main.c
-index 9fd2302..7b640eb 100644
+@@ -1259,6 +1263,7 @@
+ void RB_CheckOverflow( int verts, int indexes );
+ #define RB_CHECKOVERFLOW(v,i) if (tess.numVertexes + (v) >= SHADER_MAX_VERTEXES || tess.numIndexes + (i) >= SHADER_MAX_INDEXES ) {RB_CheckOverflow(v,i);}
+ 
++void R_InitLatLng( void );	// LinHT: tr_surface.c
+ void RB_StageIteratorGeneric( void );
+ void RB_StageIteratorSky( void );
+ void RB_StageIteratorVertexLitTexture( void );
 --- a/code/renderergl1/tr_main.c
 +++ b/code/renderergl1/tr_main.c
-@@ -1130,6 +1130,125 @@ void R_DecomposeSort( unsigned sort, int *entityNum, shader_t **shader,
+@@ -1130,6 +1130,125 @@
  R_SortDrawSurfs
  =================
  */
@@ -217,7 +723,7 @@ index 9fd2302..7b640eb 100644
  void R_SortDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs ) {
  	shader_t		*shader;
  	int				fogNum;
-@@ -1147,6 +1266,9 @@ void R_SortDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs ) {
+@@ -1147,6 +1266,9 @@
  	// sort the drawsurfs by sort type, then orientation, then shader
  	R_RadixSort( drawSurfs, numDrawSurfs );
  
@@ -227,11 +733,415 @@ index 9fd2302..7b640eb 100644
  	// check for any pass through drawing, which
  	// may cause another view to be rendered first
  	for ( i = 0 ; i < numDrawSurfs ; i++ ) {
-diff --git a/code/renderergl1/tr_shade.c b/code/renderergl1/tr_shade.c
-index 9d1fdc8..8408709 100644
+--- a/code/renderergl1/tr_marks.c
++++ b/code/renderergl1/tr_marks.c
+@@ -41,8 +41,8 @@
+ static void R_ChopPolyBehindPlane( int numInPoints, vec3_t inPoints[MAX_VERTS_ON_POLY],
+ 								   int *numOutPoints, vec3_t outPoints[MAX_VERTS_ON_POLY], 
+ 							vec3_t normal, vec_t dist, vec_t epsilon) {
+-	float		dists[MAX_VERTS_ON_POLY+4] = { 0 };
+-	int			sides[MAX_VERTS_ON_POLY+4] = { 0 };
++	float		dists[MAX_VERTS_ON_POLY+4];	// LinHT: not cleared, only 0..numInPoints are used
++	int			sides[MAX_VERTS_ON_POLY+4];
+ 	int			counts[3];
+ 	float		dot;
+ 	int			i, j;
+@@ -56,6 +56,8 @@
+ 	}
+ 
+ 	counts[0] = counts[1] = counts[2] = 0;
++	sides[0] = 0;	// for numInPoints = 0
++	dists[0] = 0;
+ 
+ 	// determine sides for each point
+ 	for ( i = 0 ; i < numInPoints ; i++ ) {
+--- /dev/null
++++ b/code/renderergl1/tr_neon.h
+@@ -0,0 +1,371 @@
++/*
++===========================================================================
++LinHT: NEON versions of the per-vertex loops of the opengl1 renderer, tuned
++for the in-order Cortex-A55. No globals here, so that the functions can be
++tested alone. The fused multiply-adds are written out in the order GCC uses
++for the scalar code (-O3 -mcpu=cortex-a55), the results are bit-identical.
++
++Loops that work on 2 or 4 vertexes at a time may read and write up to the next
++multiple of 4. All vertex arrays hold SHADER_MAX_VERTEXES (1000) entries.
++===========================================================================
++*/
++#ifndef TR_NEON_H
++#define TR_NEON_H
++
++#if defined(__aarch64__) && !defined(__AARCH64EB__)
++#define R_NEON 1
++#include <arm_neon.h>
++#include <string.h>
++#include <stdint.h>
++
++// same steps as Q_rsqrt
++static inline float32x4_t N_Rsqrt( float32x4_t n )
++{
++	float32x4_t x2 = vmulq_n_f32( n, 0.5f );
++	float32x4_t y = vreinterpretq_f32_s32( vsubq_s32( vdupq_n_s32( 0x5f3759df ), vshrq_n_s32( vreinterpretq_s32_f32( n ), 1 ) ) );
++	return vmulq_f32( y, vfmsq_f32( vdupq_n_f32( 1.5f ), y, vmulq_f32( x2, y ) ) );
++}
++
++// DotProduct as GCC contracts it: y first, then x and z fused
++static inline float32x4_t N_Dot( float32x4_t ax, float32x4_t ay, float32x4_t az, float32x4_t bx, float32x4_t by, float32x4_t bz )
++{
++	return vfmaq_f32( vfmaq_f32( vmulq_f32( ay, by ), ax, bx ), az, bz );
++}
++
++// dst[i] = src[i] + base, writes exactly n indexes
++static inline void N_AddIndexes( uint32_t *dst, const uint32_t *src, int n, uint32_t base )
++{
++	uint32x4_t b = vdupq_n_u32( base );
++	int i = 0;
++
++	for ( ; i + 8 <= n; i += 8 ) {
++		uint32x4_t p = vld1q_u32( src + i ), q = vld1q_u32( src + i + 4 );
++		vst1q_u32( dst + i, vaddq_u32( p, b ) );
++		vst1q_u32( dst + i + 4, vaddq_u32( q, b ) );
++	}
++	if ( i + 4 <= n ) {
++		vst1q_u32( dst + i, vaddq_u32( vld1q_u32( src + i ), b ) );
++		i += 4;
++	}
++	for ( ; i < n; i++ )
++		dst[i] = src[i] + base;
++}
++
++// set n colors
++static inline void N_FillColors( void *colors, int n, uint32_t c )
++{
++	uint32_t *d = colors;
++	uint32x4_t v = vdupq_n_u32( c );
++	int i;
++
++	for ( i = 0; i < n; i += 4 )
++		vst1q_u32( d + i, v );
++}
++
++// set the alpha of n colors
++static inline void N_FillAlpha( void *colors, int n, uint8_t a )
++{
++	uint32_t *d = colors;
++	uint32x4_t v = vdupq_n_u32( a );
++	int i;
++
++	for ( i = 0; i < n; i += 4 )
++		vst1q_u32( d + i, vsliq_n_u32( vld1q_u32( d + i ), v, 24 ) );
++}
++
++// take the alpha from src (xored with inv), keep the rgb of dst
++static inline void N_CopyAlpha( void *colors, const void *src, int n, uint32_t inv )
++{
++	uint32_t *d = colors;
++	const uint32_t *s = src;
++	uint32x4_t rgb = vdupq_n_u32( 0x00ffffff ), x = vdupq_n_u32( inv );
++	int i;
++
++	for ( i = 0; i < n; i += 4 )
++		vst1q_u32( d + i, vbslq_u32( rgb, vld1q_u32( d + i ), veorq_u32( vld1q_u32( s + i ), x ) ) );
++}
++
++// diffuse light, the conversion rounds to nearest even like lrintf
++static inline void N_DiffuseColor( void *colors, const float *normal, int n, const float *lightDir,
++	const float *ambient, const float *directed, uint32_t ambientInt )
++{
++	uint32_t *d = colors;
++	float32x4_t lx = vdupq_n_f32( lightDir[0] ), ly = vdupq_n_f32( lightDir[1] ), lz = vdupq_n_f32( lightDir[2] );
++	float32x4_t ar = vdupq_n_f32( ambient[0] ), ag = vdupq_n_f32( ambient[1] ), ab = vdupq_n_f32( ambient[2] );
++	float32x4_t dr = vdupq_n_f32( directed[0] ), dg = vdupq_n_f32( directed[1] ), db = vdupq_n_f32( directed[2] );
++	int32x4_t m = vdupq_n_s32( 255 );
++	uint32x4_t dark = vdupq_n_u32( ambientInt );
++	int i;
++
++	for ( i = 0; i < n; i += 4, normal += 16 ) {
++		float32x4x4_t v = vld4q_f32( normal );
++		float32x4_t in = N_Dot( v.val[0], v.val[1], v.val[2], lx, ly, lz );
++		int32x4_t r = vminq_s32( vcvtnq_s32_f32( vfmaq_f32( ar, in, dr ) ), m );
++		int32x4_t g = vminq_s32( vcvtnq_s32_f32( vfmaq_f32( ag, in, dg ) ), m );
++		int32x4_t b = vminq_s32( vcvtnq_s32_f32( vfmaq_f32( ab, in, db ) ), m );
++		uint32x4_t c = vreinterpretq_u32_s32( vsliq_n_s32( r, g, 8 ) );
++		c = vsliq_n_u32( vsliq_n_u32( c, vreinterpretq_u32_s32( b ), 16 ), vreinterpretq_u32_s32( m ), 24 );
++		vst1q_u32( d + i, vbslq_u32( vclezq_f32( in ), dark, c ) );
++	}
++}
++
++static inline void N_SpecularAlpha( void *colors, const float *xyz, const float *normal, int n,
++	const float *light, const float *view )
++{
++	uint32_t *d = colors;
++	float32x4_t ox = vdupq_n_f32( light[0] ), oy = vdupq_n_f32( light[1] ), oz = vdupq_n_f32( light[2] );
++	float32x4_t ex = vdupq_n_f32( view[0] ), ey = vdupq_n_f32( view[1] ), ez = vdupq_n_f32( view[2] );
++	int i;
++
++	for ( i = 0; i < n; i += 4, xyz += 16, normal += 16 ) {
++		float32x4x4_t p = vld4q_f32( xyz ), m = vld4q_f32( normal );
++		float32x4_t lx = vsubq_f32( ox, p.val[0] ), ly = vsubq_f32( oy, p.val[1] ), lz = vsubq_f32( oz, p.val[2] );
++		float32x4_t vx = vsubq_f32( ex, p.val[0] ), vy = vsubq_f32( ey, p.val[1] ), vz = vsubq_f32( ez, p.val[2] );
++		float32x4_t il = N_Rsqrt( N_Dot( lx, ly, lz, lx, ly, lz ) );
++		float32x4_t iv = N_Rsqrt( N_Dot( vx, vy, vz, vx, vy, vz ) );
++		float32x4_t s, l;
++		int32x4_t b;
++
++		lx = vmulq_f32( lx, il );
++		ly = vmulq_f32( ly, il );
++		lz = vmulq_f32( lz, il );
++		s = N_Dot( m.val[0], m.val[1], m.val[2], lx, ly, lz );
++		lx = vfmaq_f32( vnegq_f32( lx ), vaddq_f32( m.val[0], m.val[0] ), s );
++		ly = vfmaq_f32( vnegq_f32( ly ), vaddq_f32( m.val[1], m.val[1] ), s );
++		lz = vfmaq_f32( vnegq_f32( lz ), vaddq_f32( m.val[2], m.val[2] ), s );
++		l = vmulq_f32( N_Dot( lx, ly, lz, vx, vy, vz ), iv );
++		l = vreinterpretq_f32_u32( vbicq_u32( vreinterpretq_u32_f32( l ), vcltzq_f32( l ) ) );
++		l = vmulq_f32( l, l );
++		l = vmulq_f32( l, l );
++		b = vminq_s32( vcvtq_s32_f32( vmulq_n_f32( l, 255.0f ) ), vdupq_n_s32( 255 ) );
++		vst1q_u32( d + i, vsliq_n_u32( vld1q_u32( d + i ), vreinterpretq_u32_s32( b ), 24 ) );
++	}
++}
++
++// one of the two texture coordinate pairs of every vertex
++static inline void N_PickTexCoords( float *st, const float *tc, int n, int second )
++{
++	int i;
++
++	for ( i = 0; i < n; i += 4, st += 8, tc += 16 ) {
++		float64x2_t a = vld1q_f64( (const double *)tc ), b = vld1q_f64( (const double *)( tc + 4 ) );
++		float64x2_t c = vld1q_f64( (const double *)( tc + 8 ) ), d = vld1q_f64( (const double *)( tc + 12 ) );
++		vst1q_f64( (double *)st, second ? vzip2q_f64( a, b ) : vzip1q_f64( a, b ) );
++		vst1q_f64( (double *)( st + 4 ), second ? vzip2q_f64( c, d ) : vzip1q_f64( c, d ) );
++	}
++}
++
++// two pairs of texture coordinates side by side
++static inline void N_ZipTexCoords( float *out, const float *a, const float *b, int n )
++{
++	int i;
++
++	for ( i = 0; i < n; i += 4, out += 16, a += 8, b += 8 ) {
++		float64x2_t a0 = vld1q_f64( (const double *)a ), a1 = vld1q_f64( (const double *)( a + 4 ) );
++		float64x2_t b0 = vld1q_f64( (const double *)b ), b1 = vld1q_f64( (const double *)( b + 4 ) );
++		vst1q_f64( (double *)out, vzip1q_f64( a0, b0 ) );
++		vst1q_f64( (double *)( out + 4 ), vzip2q_f64( a0, b0 ) );
++		vst1q_f64( (double *)( out + 8 ), vzip1q_f64( a1, b1 ) );
++		vst1q_f64( (double *)( out + 12 ), vzip2q_f64( a1, b1 ) );
++	}
++}
++
++static inline void N_EnvTexCoords( float *st, const float *xyz, const float *normal, int n, const float *view )
++{
++	float32x4_t ex = vdupq_n_f32( view[0] ), ey = vdupq_n_f32( view[1] ), ez = vdupq_n_f32( view[2] );
++	float32x4_t h = vdupq_n_f32( 0.5f );
++	int i;
++
++	for ( i = 0; i < n; i += 4, xyz += 16, normal += 16, st += 8 ) {
++		float32x4x4_t p = vld4q_f32( xyz ), m = vld4q_f32( normal );
++		float32x4_t vx = vsubq_f32( ex, p.val[0] ), vy = vsubq_f32( ey, p.val[1] ), vz = vsubq_f32( ez, p.val[2] );
++		float32x4_t il = N_Rsqrt( N_Dot( vx, vy, vz, vx, vy, vz ) ), d;
++		float32x4x2_t o;
++
++		vx = vmulq_f32( vx, il );
++		vy = vmulq_f32( vy, il );
++		vz = vmulq_f32( vz, il );
++		d = N_Dot( m.val[0], m.val[1], m.val[2], vx, vy, vz );
++		vy = vfmaq_f32( vnegq_f32( vy ), vaddq_f32( m.val[1], m.val[1] ), d );
++		vz = vfmaq_f32( vnegq_f32( vz ), vaddq_f32( m.val[2], m.val[2] ), d );
++		// the scalar code does this step in double, the rounded result is the same
++		o.val[0] = vfmaq_f32( h, vy, h );
++		o.val[1] = vfmsq_f32( h, vz, h );
++		vst2q_f32( st, o );
++	}
++}
++
++static inline void N_TurbTexCoords( float *st, const float *xyz, int n, double now, float amplitude, const float *table )
++{
++	float64x2_t vn = vdupq_n_f64( now );
++	int i;
++
++	for ( i = 0; i < n; i++, st += 2, xyz += 4 ) {
++		float32x2_t p = vld1_f32( xyz ), t;
++		uint64x2_t k;
++
++		p = vadd_f32( p, vset_lane_f32( xyz[2], vdup_n_f32( 0 ), 0 ) );
++		k = vreinterpretq_u64_s64( vcvtq_n_s64_f64( vfmaq_n_f64( vn, vcvt_f64_f32( p ), 1.0 / 1024 ), 10 ) );
++		t = vld1_dup_f32( table + ( vgetq_lane_u64( k, 0 ) & 1023 ) );
++		t = vld1_lane_f32( table + ( vgetq_lane_u64( k, 1 ) & 1023 ), t, 1 );
++		vst1_f32( st, vfma_n_f32( vld1_f32( st ), t, amplitude ) );
++	}
++}
++
++static inline void N_ScaleTexCoords( float *st, int n, const float *scale )
++{
++	float32x2_t s = vld1_f32( scale );
++	float32x4_t v = vcombine_f32( s, s );
++	int i;
++
++	for ( i = 0; i < n; i += 4, st += 8 ) {
++		float32x4_t a = vld1q_f32( st ), b = vld1q_f32( st + 4 );
++		vst1q_f32( st, vmulq_f32( a, v ) );
++		vst1q_f32( st + 4, vmulq_f32( b, v ) );
++	}
++}
++
++// the sum is made in double like in the scalar code
++static inline void N_ScrollTexCoords( float *st, int n, double s, double t )
++{
++	float64x2_t v = vsetq_lane_f64( t, vdupq_n_f64( s ), 1 );
++	int i;
++
++	for ( i = 0; i < n; i += 2, st += 4 ) {
++		float32x4_t a = vld1q_f32( st );
++		float64x2_t lo = vaddq_f64( vcvt_f64_f32( vget_low_f32( a ) ), v );
++		float64x2_t hi = vaddq_f64( vcvt_high_f64_f32( a ), v );
++		vst1q_f32( st, vcvt_high_f32_f64( vcvt_f32_f64( lo ), hi ) );
++	}
++}
++
++static inline void N_TransformTexCoords( float *st, int n, const float m[2][2], const float *trans )
++{
++	float32x2_t d0 = vld1_f32( m[0] ), d1 = vld1_f32( m[1] ), dt = vld1_f32( trans );
++	float32x4_t m0 = vcombine_f32( d0, d0 ), m1 = vcombine_f32( d1, d1 ), vt = vcombine_f32( dt, dt );
++	int i;
++
++	for ( i = 0; i < n; i += 4, st += 8 ) {
++		float32x4_t a = vld1q_f32( st ), b = vld1q_f32( st + 4 );
++		float32x4_t p = vmulq_f32( vtrn2q_f32( a, a ), m1 ), q = vmulq_f32( vtrn2q_f32( b, b ), m1 );
++		p = vfmaq_f32( p, vtrn1q_f32( a, a ), m0 );
++		q = vfmaq_f32( q, vtrn1q_f32( b, b ), m0 );
++		vst1q_f32( st, vaddq_f32( p, vt ) );
++		vst1q_f32( st + 4, vaddq_f32( q, vt ) );
++	}
++}
++
++// cos and sin of the 256 angles of a packed MD3 normal, from the sine table
++typedef struct { float cs[256][2]; } latLng_t;
++
++static inline void N_InitLatLng( latLng_t *t, const float *sinTable )
++{
++	int i;
++
++	for ( i = 0; i < 256; i++ ) {
++		t->cs[i][0] = sinTable[( i * 4 + 256 ) & 1023];
++		t->cs[i][1] = sinTable[i * 4];
++	}
++}
++
++// unpack 4 normals, n = 4 x 16 bit: longitude in the low byte
++static inline void N_Normals4( const latLng_t *t, uint64_t n, float32x4_t *x, float32x4_t *y, float32x4_t *z )
++{
++#define LL( s ) vld1_f32( t->cs[( n >> ( s ) ) & 255] )
++	float32x4_t g0 = vcombine_f32( LL( 0 ), LL( 16 ) ), g1 = vcombine_f32( LL( 32 ), LL( 48 ) );
++	float32x4_t a0 = vcombine_f32( LL( 8 ), LL( 24 ) ), a1 = vcombine_f32( LL( 40 ), LL( 56 ) );
++#undef LL
++	float32x4_t s = vuzp2q_f32( g0, g1 );
++	*z = vuzp1q_f32( g0, g1 );
++	*x = vmulq_f32( vuzp1q_f32( a0, a1 ), s );
++	*y = vmulq_f32( vuzp2q_f32( a0, a1 ), s );
++}
++
++static inline void N_Lerp4( const latLng_t *t, const int16_t *cur, const int16_t *old, float *xyz, float *normal,
++	float newScale, float oldScale, float newNormal, float oldNormal )
++{
++	int16x4x4_t a = vld4_s16( cur );
++	float32x4x4_t p, m;
++
++	p.val[0] = vmulq_n_f32( vcvtq_f32_s32( vmovl_s16( a.val[0] ) ), newScale );
++	p.val[1] = vmulq_n_f32( vcvtq_f32_s32( vmovl_s16( a.val[1] ) ), newScale );
++	p.val[2] = vmulq_n_f32( vcvtq_f32_s32( vmovl_s16( a.val[2] ) ), newScale );
++	p.val[3] = vdupq_n_f32( 0 );
++	m.val[3] = p.val[3];
++	N_Normals4( t, vget_lane_u64( vreinterpret_u64_s16( a.val[3] ), 0 ), &m.val[0], &m.val[1], &m.val[2] );
++	if ( old ) {
++		int16x4x4_t b = vld4_s16( old );
++		float32x4_t x, y, z, l;
++
++		p.val[0] = vfmaq_n_f32( p.val[0], vcvtq_f32_s32( vmovl_s16( b.val[0] ) ), oldScale );
++		p.val[1] = vfmaq_n_f32( p.val[1], vcvtq_f32_s32( vmovl_s16( b.val[1] ) ), oldScale );
++		p.val[2] = vfmaq_n_f32( p.val[2], vcvtq_f32_s32( vmovl_s16( b.val[2] ) ), oldScale );
++		N_Normals4( t, vget_lane_u64( vreinterpret_u64_s16( b.val[3] ), 0 ), &x, &y, &z );
++		x = vfmaq_n_f32( vmulq_n_f32( m.val[0], newNormal ), x, oldNormal );
++		y = vfmaq_n_f32( vmulq_n_f32( m.val[1], newNormal ), y, oldNormal );
++		z = vfmaq_n_f32( vmulq_n_f32( m.val[2], newNormal ), z, oldNormal );
++		l = N_Rsqrt( N_Dot( x, y, z, x, y, z ) );
++		m.val[0] = vmulq_f32( x, l );
++		m.val[1] = vmulq_f32( y, l );
++		m.val[2] = vmulq_f32( z, l );
++	}
++	vst4q_f32( xyz, p );
++	vst4q_f32( normal, m );
++}
++
++// old = NULL: no interpolation. Reads and writes exactly n vertexes
++static inline void N_LerpMesh( const latLng_t *t, const int16_t *cur, const int16_t *old, float *xyz, float *normal, int n,
++	float newScale, float oldScale, float newNormal, float oldNormal )
++{
++	int i;
++
++	if ( n < 4 ) {
++		int16_t c[16] = { 0 }, o[16] = { 0 };
++		float x[16], m[16];
++		if ( n <= 0 )
++			return;
++		memcpy( c, cur, n * 8 );
++		if ( old )
++			memcpy( o, old, n * 8 );
++		N_Lerp4( t, c, old ? o : NULL, x, m, newScale, oldScale, newNormal, oldNormal );
++		memcpy( xyz, x, n * 16 );
++		memcpy( normal, m, n * 16 );
++		return;
++	}
++	for ( i = 0; i < n; i += 4 ) {
++		int k = i + 4 <= n ? i : n - 4;	// the last step overlaps
++		N_Lerp4( t, cur + k * 4, old ? old + k * 4 : NULL, xyz + k * 4, normal + k * 4, newScale, oldScale, newNormal, oldNormal );
++	}
++}
++
++// st pairs of a model into the first pair of the vertexes, the second is kept
++static inline void N_SpreadTexCoords( float *tc, const float *st, int n )
++{
++	int i;
++
++	for ( i = 0; i + 2 <= n; i += 2, tc += 8, st += 4 ) {
++		float64x2_t a = vld1q_f64( (const double *)st );
++		vst1q_lane_f64( (double *)tc, a, 0 );
++		vst1q_lane_f64( (double *)( tc + 4 ), a, 1 );
++	}
++	if ( i < n )
++		vst1_f32( tc, vld1_f32( st ) );
++}
++
++// vertexes of a flat surface: 8 words each, x y z s t ls lt color
++static inline void N_FaceVertexes( const float *v, int n, float *xyz, float *tc, uint32_t *color, int32_t *dl, int32_t dlightBits )
++{
++	int i;
++
++	for ( i = 0; i < n; i++, v += 8, xyz += 4, tc += 4 ) {
++		float32x4_t p = vld1q_f32( v ), q = vld1q_f32( v + 3 );
++		uint32_t c;
++		memcpy( &c, v + 7, 4 );
++		vst1q_f32( xyz, p );	// the 4th word is not used
++		vst1q_f32( tc, q );
++		color[i] = c;
++		dl[i] = dlightBits;
++	}
++}
++#endif
++#endif
 --- a/code/renderergl1/tr_shade.c
 +++ b/code/renderergl1/tr_shade.c
-@@ -151,6 +151,158 @@ static void R_DrawStripElements( int numIndexes, const glIndex_t *indexes, void
+@@ -21,7 +21,8 @@
+ */
+ // tr_shade.c
+ 
+-#include "tr_local.h" 
++#include "tr_local.h"
++#include "tr_neon.h"
+ 
+ /*
+ 
+@@ -151,6 +152,158 @@
  
  
  
@@ -390,7 +1300,7 @@ index 9d1fdc8..8408709 100644
  /*
  ==================
  R_DrawElements
-@@ -160,7 +312,18 @@ instead of using the single glDrawElements call that may be inefficient
+@@ -160,7 +313,18 @@
  without compiled vertex arrays.
  ==================
  */
@@ -409,7 +1319,7 @@ index 9d1fdc8..8408709 100644
  	int		primitives;
  
  	primitives = r_primitives->integer;
-@@ -557,6 +720,7 @@ static void ProjectDlightTexture_scalar( void ) {
+@@ -557,6 +721,7 @@
  }
  
  static void ProjectDlightTexture( void ) {
@@ -417,7 +1327,7 @@ index 9d1fdc8..8408709 100644
  #if idppc_altivec
  	if (com_altivec->integer) {
  		// must be in a separate translation unit or G3 systems will crash.
-@@ -576,6 +740,7 @@ Blends a fog texture on top of everything else
+@@ -576,6 +741,7 @@
  ===================
  */
  static void RB_FogPass( void ) {
@@ -425,7 +1335,97 @@ index 9d1fdc8..8408709 100644
  	fog_t		*fog;
  	int			i;
  
-@@ -922,6 +1087,350 @@ static void ComputeTexCoords( shaderStage_t *pStage ) {
+@@ -632,9 +798,13 @@
+ 			Com_Memcpy( tess.svars.colors, tess.vertexColors, tess.numVertexes * sizeof( tess.vertexColors[0] ) );
+ 			break;
+ 		case CGEN_CONST:
++#ifdef R_NEON
++			N_FillColors( tess.svars.colors, tess.numVertexes, *(uint32_t *)pStage->constantColor );
++#else
+ 			for ( i = 0; i < tess.numVertexes; i++ ) {
+ 				*(int *)tess.svars.colors[i] = *(int *)pStage->constantColor;
+ 			}
++#endif
+ 			break;
+ 		case CGEN_VERTEX:
+ 			if ( tr.identityLight == 1 )
+@@ -705,17 +875,25 @@
+ 		if ( pStage->rgbGen != CGEN_IDENTITY ) {
+ 			if ( ( pStage->rgbGen == CGEN_VERTEX && tr.identityLight != 1 ) ||
+ 				 pStage->rgbGen != CGEN_VERTEX ) {
++#ifdef R_NEON
++				N_FillAlpha( tess.svars.colors, tess.numVertexes, 0xff );
++#else
+ 				for ( i = 0; i < tess.numVertexes; i++ ) {
+ 					tess.svars.colors[i][3] = 0xff;
+ 				}
++#endif
+ 			}
+ 		}
+ 		break;
+ 	case AGEN_CONST:
+ 		if ( pStage->rgbGen != CGEN_CONST ) {
++#ifdef R_NEON
++			N_FillAlpha( tess.svars.colors, tess.numVertexes, pStage->constantColor[3] );
++#else
+ 			for ( i = 0; i < tess.numVertexes; i++ ) {
+ 				tess.svars.colors[i][3] = pStage->constantColor[3];
+ 			}
++#endif
+ 		}
+ 		break;
+ 	case AGEN_WAVEFORM:
+@@ -732,16 +910,24 @@
+ 		break;
+     case AGEN_VERTEX:
+ 		if ( pStage->rgbGen != CGEN_VERTEX ) {
++#ifdef R_NEON
++			N_CopyAlpha( tess.svars.colors, tess.vertexColors, tess.numVertexes, 0 );
++#else
+ 			for ( i = 0; i < tess.numVertexes; i++ ) {
+ 				tess.svars.colors[i][3] = tess.vertexColors[i][3];
+ 			}
++#endif
+ 		}
+         break;
+     case AGEN_ONE_MINUS_VERTEX:
++#ifdef R_NEON
++		N_CopyAlpha( tess.svars.colors, tess.vertexColors, tess.numVertexes, 0xffffffff );
++#else
+         for ( i = 0; i < tess.numVertexes; i++ )
+         {
+ 			tess.svars.colors[i][3] = 255 - tess.vertexColors[i][3];
+         }
++#endif
+         break;
+ 	case AGEN_PORTAL:
+ 		{
+@@ -842,16 +1028,24 @@
+ 			Com_Memset( tess.svars.texcoords[b], 0, sizeof( float ) * 2 * tess.numVertexes );
+ 			break;
+ 		case TCGEN_TEXTURE:
++#ifdef R_NEON
++			N_PickTexCoords( tess.svars.texcoords[b][0], tess.texCoords[0][0], tess.numVertexes, 0 );
++#else
+ 			for ( i = 0 ; i < tess.numVertexes ; i++ ) {
+ 				tess.svars.texcoords[b][i][0] = tess.texCoords[i][0][0];
+ 				tess.svars.texcoords[b][i][1] = tess.texCoords[i][0][1];
+ 			}
++#endif
+ 			break;
+ 		case TCGEN_LIGHTMAP:
++#ifdef R_NEON
++			N_PickTexCoords( tess.svars.texcoords[b][0], tess.texCoords[0][0], tess.numVertexes, 1 );
++#else
+ 			for ( i = 0 ; i < tess.numVertexes ; i++ ) {
+ 				tess.svars.texcoords[b][i][0] = tess.texCoords[i][1][0];
+ 				tess.svars.texcoords[b][i][1] = tess.texCoords[i][1][1];
+ 			}
++#endif
+ 			break;
+ 		case TCGEN_VECTOR:
+ 			for ( i = 0 ; i < tess.numVertexes ; i++ ) {
+@@ -922,6 +1116,396 @@
  	}
  }
  
@@ -441,13 +1441,17 @@ index 9d1fdc8..8408709 100644
 +that replays the stages in order on a register copy of the framebuffer value:
 +per stage texture(s) x vertex color, alpha test (skips the stage, or discards
 +for stage 0), fixed-function blend equation, clamp, and rounding to 8 bits
-+exactly like the real RGBA8 framebuffer between passes. Colors/texcoords per
++like the real RGBA8 framebuffer between passes. The copy D holds 0..255, not
++0..1, so nothing has to be divided (a vector division takes as long as ten
++other instructions on the Cortex-A55). It is clamped only where a sum can get
++too large, and after the last stage the framebuffer does the rounding. Colors/texcoords per
 +stage are still generated on the CPU by ComputeColors/ComputeTexCoords.
 +Fog and dynamic light passes are unchanged (drawn after, as before).
 +=============================================================================
 +*/
 +#define CL_MAX_STAGES	4
 +#define CL_MAX_PROGS	96
++#define CL_WHITE	( 1 << 26 )	// key: the vertex colors are all white, not used
 +
 +static GLuint (APIENTRYP cl_CreateShader)( GLenum );
 +static void (APIENTRYP cl_ShaderSource)( GLuint, GLsizei, const char **, const GLint * );
@@ -478,7 +1482,7 @@ index 9d1fdc8..8408709 100644
 +static int clNumProgs;
 +
 +static color4ub_t clColors[CL_MAX_STAGES][SHADER_MAX_VERTEXES];
-+static vec2_t clTc[CL_MAX_STAGES][2][SHADER_MAX_VERTEXES];
++static vec4_t clTc[CL_MAX_STAGES][SHADER_MAX_VERTEXES];
 +
 +void R_CollapseReset( void )	// GL context gone (vid_restart / shutdown)
 +{
@@ -516,35 +1520,49 @@ index 9d1fdc8..8408709 100644
 +	return qtrue;
 +}
 +
-+static const char *R_ClSrcFactor( unsigned b )
++// color * source factor * 255, NULL: 0
++static const char *R_ClSrcTerm( unsigned b )
 +{
 +	switch ( b & GLS_SRCBLEND_BITS ) {
-+	case GLS_SRCBLEND_ZERO: return "vec4(0.0)";
-+	case GLS_SRCBLEND_ONE: return "vec4(1.0)";
-+	case GLS_SRCBLEND_DST_COLOR: return "d";
-+	case GLS_SRCBLEND_ONE_MINUS_DST_COLOR: return "(1.0-d)";
-+	case GLS_SRCBLEND_SRC_ALPHA: return "vec4(c.a)";
-+	case GLS_SRCBLEND_ONE_MINUS_SRC_ALPHA: return "vec4(1.0-c.a)";
-+	case GLS_SRCBLEND_DST_ALPHA: return "vec4(d.a)";
-+	case GLS_SRCBLEND_ONE_MINUS_DST_ALPHA: return "vec4(1.0-d.a)";
-+	case GLS_SRCBLEND_ALPHA_SATURATE: return "vec4(vec3(min(c.a,1.0-d.a)),1.0)";
-+	default: return "vec4(1.0)";	// no blend bits: GL default src factor ONE
++	case GLS_SRCBLEND_ZERO: return NULL;
++	case GLS_SRCBLEND_DST_COLOR: return "c*D";
++	case GLS_SRCBLEND_ONE_MINUS_DST_COLOR: return "c*(255.0-D)";
++	case GLS_SRCBLEND_SRC_ALPHA: return "c*(c.a*255.0)";
++	case GLS_SRCBLEND_ONE_MINUS_SRC_ALPHA: return "c*(255.0-c.a*255.0)";
++	case GLS_SRCBLEND_DST_ALPHA: return "c*D.a";
++	case GLS_SRCBLEND_ONE_MINUS_DST_ALPHA: return "c*(255.0-D.a)";
++	case GLS_SRCBLEND_ALPHA_SATURATE: return "c*vec4(vec3(min(c.a*255.0,255.0-D.a)),255.0)";
++	default: return "c*255.0";	// ONE, also without blend bits
 +	}
 +}
 +
-+static const char *R_ClDstFactor( unsigned b )
++// D * destination factor, NULL: 0
++static const char *R_ClDstTerm( unsigned b )
 +{
 +	switch ( b & GLS_DSTBLEND_BITS ) {
-+	case GLS_DSTBLEND_ZERO: return "vec4(0.0)";
-+	case GLS_DSTBLEND_ONE: return "vec4(1.0)";
-+	case GLS_DSTBLEND_SRC_COLOR: return "c";
-+	case GLS_DSTBLEND_ONE_MINUS_SRC_COLOR: return "(1.0-c)";
-+	case GLS_DSTBLEND_SRC_ALPHA: return "vec4(c.a)";
-+	case GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA: return "vec4(1.0-c.a)";
-+	case GLS_DSTBLEND_DST_ALPHA: return "vec4(d.a)";
-+	case GLS_DSTBLEND_ONE_MINUS_DST_ALPHA: return "vec4(1.0-d.a)";
-+	default: return "vec4(0.0)";	// no blend bits: GL default dst factor ZERO
++	case GLS_DSTBLEND_ONE: return "D";
++	case GLS_DSTBLEND_SRC_COLOR: return "D*c";
++	case GLS_DSTBLEND_ONE_MINUS_SRC_COLOR: return "D*(1.0-c)";
++	case GLS_DSTBLEND_SRC_ALPHA: return "D*c.a";
++	case GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA: return "D*(1.0-c.a)";
++	case GLS_DSTBLEND_DST_ALPHA: return "D*(D.a*(1.0/255.0))";
++	case GLS_DSTBLEND_ONE_MINUS_DST_ALPHA: return "D*(1.0-D.a*(1.0/255.0))";
++	default: return NULL;	// ZERO, also without blend bits
 +	}
++}
++
++// can the sum of both be more than 255?
++static qboolean R_ClNeedsClamp( unsigned b )
++{
++	unsigned s = b & GLS_SRCBLEND_BITS, d = b & GLS_DSTBLEND_BITS;
++	if ( !R_ClSrcTerm( b ) || !R_ClDstTerm( b ) )
++		return qfalse;
++	return !( ( s == GLS_SRCBLEND_SRC_ALPHA && d == GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA ) ||
++		( s == GLS_SRCBLEND_ONE_MINUS_SRC_ALPHA && d == GLS_DSTBLEND_SRC_ALPHA ) ||
++		( s == GLS_SRCBLEND_DST_ALPHA && d == GLS_DSTBLEND_ONE_MINUS_DST_ALPHA ) ||
++		( s == GLS_SRCBLEND_ONE_MINUS_DST_ALPHA && d == GLS_DSTBLEND_DST_ALPHA ) ||
++		( s == GLS_SRCBLEND_ONE_MINUS_DST_COLOR && d == GLS_DSTBLEND_ONE ) ||
++		( s == GLS_SRCBLEND_ONE && d == GLS_DSTBLEND_ONE_MINUS_SRC_COLOR ) );
 +}
 +
 +static GLuint R_ClCompile( GLenum type, const char *src )
@@ -573,29 +1591,44 @@ index 9d1fdc8..8408709 100644
 +
 +	o = vs;
 +	o += sprintf( o, "#version 120\n" );
-+	for ( i = 0; i < n; i++ )
-+		o += sprintf( o, "attribute vec4 a_col%d; attribute vec4 a_tc%d; varying vec4 v_col%d; varying vec4 v_tc%d;\n", i, i, i, i );
++	for ( i = 0; i < n; i++ ) {
++		const char *tc = cp->key[i] >> 24 & 0x3 ? "vec4" : "vec2";
++		if ( !( cp->key[i] & CL_WHITE ) )
++			o += sprintf( o, "attribute vec4 a_col%d; varying vec4 v_col%d;\n", i, i );
++		o += sprintf( o, "attribute %s a_tc%d; varying %s v_tc%d;\n", tc, i, tc, i );
++	}
 +	o += sprintf( o, "void main() {\n gl_Position = ftransform();\n gl_ClipVertex = gl_ModelViewMatrix * gl_Vertex;\n" );
-+	for ( i = 0; i < n; i++ )
-+		o += sprintf( o, " v_col%d = a_col%d; v_tc%d = a_tc%d;\n", i, i, i, i );
++	for ( i = 0; i < n; i++ ) {
++		if ( !( cp->key[i] & CL_WHITE ) )
++			o += sprintf( o, " v_col%d = a_col%d;\n", i, i );
++		o += sprintf( o, " v_tc%d = a_tc%d;\n", i, i );
++	}
 +	o += sprintf( o, "}\n" );
 +
 +	o = fs;
 +	o += sprintf( o, "#version 120\n" );
-+	for ( i = 0; i < n; i++ )
-+		o += sprintf( o, "uniform sampler2D u_t%da; uniform sampler2D u_t%db; varying vec4 v_col%d; varying vec4 v_tc%d;\n", i, i, i, i );
-+	// framebuffer emulation: clamp + round to 8 bits
-+	o += sprintf( o, "vec4 fb(vec4 x) { return floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 255.0; }\n" );
-+	o += sprintf( o, "void main() {\n vec4 d = vec4(0.0); vec4 c;\n" );
++	for ( i = 0; i < n; i++ ) {
++		unsigned env = cp->key[i] >> 24 & 0x3;
++		o += sprintf( o, "uniform sampler2D u_t%da; varying %s v_tc%d;\n", i, env ? "vec4" : "vec2", i );
++		if ( env )
++			o += sprintf( o, "uniform sampler2D u_t%db;\n", i );
++		if ( !( cp->key[i] & CL_WHITE ) )
++			o += sprintf( o, "varying vec4 v_col%d;\n", i );
++	}
++	// colors and textures are within 0..1, pixel centers are inside of the triangle
++	o += sprintf( o, "void main() {\n vec4 D; vec4 c;\n" );
 +	for ( i = 0; i < n; i++ ) {
 +		unsigned key = cp->key[i];
 +		unsigned env = key >> 24 & 0x3;	// 0 none, 1 modulate, 2 add, 3 decal
 +		unsigned atest = key & GLS_ATEST_BITS;
-+		o += sprintf( o, " c = clamp(v_col%d * texture2D(u_t%da, v_tc%d.xy), 0.0, 1.0);\n", i, i, i );
++		const char *st, *dt, *round0 = i < n - 1 ? "floor(" : "", *round1 = i < n - 1 ? " + 0.5)" : "";
++		o += sprintf( o, " c = texture2D(u_t%da, v_tc%d.xy);\n", i, i );
++		if ( !( key & CL_WHITE ) )
++			o += sprintf( o, " c *= v_col%d;\n", i );
 +		if ( env ) {
 +			o += sprintf( o, " { vec4 t = texture2D(u_t%db, v_tc%d.zw);\n", i, i );
 +			if ( env == 1 ) o += sprintf( o, "   c = c * t;\n" );
-+			else if ( env == 2 ) o += sprintf( o, "   c = vec4(clamp(c.rgb + t.rgb, 0.0, 1.0), c.a * t.a);\n" );
++			else if ( env == 2 ) o += sprintf( o, "   c = vec4(min(c.rgb + t.rgb, 1.0), c.a * t.a);\n" );
 +			else o += sprintf( o, "   c = vec4(mix(c.rgb, t.rgb, t.a), c.a);\n" );
 +			o += sprintf( o, " }\n" );
 +		}
@@ -606,12 +1639,16 @@ index 9d1fdc8..8408709 100644
 +			else
 +				o += sprintf( o, " if (%s)\n", cond );
 +		}
-+		if ( i == 0 )
-+			o += sprintf( o, " d = fb(c);\n" );
++		st = i ? R_ClSrcTerm( key ) : "c*255.0";
++		dt = i ? R_ClDstTerm( key ) : NULL;
++		if ( !st && !dt )
++			o += sprintf( o, " D = vec4(0.0);\n" );
++		else if ( i && R_ClNeedsClamp( key ) )
++			o += sprintf( o, " D = %smin(%s + %s, 255.0)%s;\n", round0, st, dt, round1 );
 +		else
-+			o += sprintf( o, " d = fb(c * %s + d * %s);\n", R_ClSrcFactor( key ), R_ClDstFactor( key ) );
++			o += sprintf( o, " D = %s%s%s%s%s;\n", round0, st ? st : "", st && dt ? " + " : "", dt ? dt : "", round1 );
 +	}
-+	o += sprintf( o, " gl_FragColor = d;\n}\n" );
++	o += sprintf( o, " gl_FragColor = D * (1.0 / 255.0);\n}\n" );
 +
 +	v = R_ClCompile( 0x8B31 /* GL_VERTEX_SHADER */, vs );
 +	f = R_ClCompile( 0x8B30 /* GL_FRAGMENT_SHADER */, fs );
@@ -635,7 +1672,8 @@ index 9d1fdc8..8408709 100644
 +	cl_UseProgram( prog );
 +	for ( i = 0; i < n; i++ ) {
 +		cl_Uniform1i( cl_GetUniformLocation( prog, va( "u_t%da", i ) ), 2 * i );
-+		cl_Uniform1i( cl_GetUniformLocation( prog, va( "u_t%db", i ) ), 2 * i + 1 );
++		if ( cp->key[i] >> 24 & 0x3 )
++			cl_Uniform1i( cl_GetUniformLocation( prog, va( "u_t%db", i ) ), 2 * i + 1 );
 +	}
 +	cl_UseProgram( 0 );
 +	return prog;
@@ -666,7 +1704,7 @@ index 9d1fdc8..8408709 100644
 +{
 +	clProg_t key, *cp = NULL;
 +	shaderStage_t *pStage;
-+	int i, n = 0, b, env;
++	int i, n = 0, env;
 +	unsigned stage0bits = 0;
 +
 +	if ( !r_collapse->integer || r_lightmap->integer || backEnd.projection2D )
@@ -706,6 +1744,35 @@ index 9d1fdc8..8408709 100644
 +	if ( !R_CollapseLoad() )
 +		return qfalse;
 +
++	// per-stage vertex colors and texcoords, generated by the usual CPU code
++	for ( i = 0; i < n; i++ ) {
++		unsigned white = 0xffffffffu;
++		int v;
++		pStage = tess.xstages[i];
++		ComputeColors( pStage );
++		ComputeTexCoords( pStage );
++		for ( v = 0; v < input->numVertexes; v++ ) {
++			unsigned u;
++			memcpy( &u, input->svars.colors[v], 4 );
++			white &= u;
++		}
++		if ( white == 0xffffffffu )
++			key.key[i] |= CL_WHITE;
++		else
++			Com_Memcpy( clColors[i], input->svars.colors, input->numVertexes * sizeof( color4ub_t ) );
++		if ( key.key[i] >> 24 & 0x3 )	// two textures: both coordinates in one attribute
++#ifdef R_NEON
++			N_ZipTexCoords( clTc[i][0], input->svars.texcoords[0][0], input->svars.texcoords[1][0], input->numVertexes );
++#else
++			for ( v = 0; v < input->numVertexes; v++ ) {
++				clTc[i][v][0] = input->svars.texcoords[0][v][0]; clTc[i][v][1] = input->svars.texcoords[0][v][1];
++				clTc[i][v][2] = input->svars.texcoords[1][v][0]; clTc[i][v][3] = input->svars.texcoords[1][v][1];
++			}
++#endif
++		else
++			Com_Memcpy( clTc[i], input->svars.texcoords[0], input->numVertexes * sizeof( vec2_t ) );
++	}
++
 +	key.numStages = n;
 +	for ( i = 0; i < clNumProgs; i++ )
 +		if ( clProgs[i].numStages == n && !memcmp( clProgs[i].key, key.key, sizeof( key.key ) ) ) {
@@ -723,48 +1790,27 @@ index 9d1fdc8..8408709 100644
 +	if ( cp->bad )
 +		return qfalse;
 +
-+	// per-stage vertex colors and texcoords, generated by the usual CPU code
++	GL_State( stage0bits );
 +	for ( i = 0; i < n; i++ ) {
 +		pStage = tess.xstages[i];
-+		ComputeColors( pStage );
-+		ComputeTexCoords( pStage );
-+		Com_Memcpy( clColors[i], input->svars.colors, input->numVertexes * sizeof( color4ub_t ) );
-+		for ( b = 0; b < 2; b++ ) {
-+			if ( b == 1 && !pStage->bundle[1].image[0] ) {
-+				Com_Memcpy( clTc[i][1], input->svars.texcoords[0], input->numVertexes * sizeof( vec2_t ) );
-+				continue;
-+			}
-+			Com_Memcpy( clTc[i][b], input->svars.texcoords[b], input->numVertexes * sizeof( vec2_t ) );
-+		}
-+	}
-+	// interleave tc0/tc1 per stage into vec4 (reuse clTc[i][0] storage? keep simple: two attribs packed by stride)
-+	{
-+		static vec4_t tc4[CL_MAX_STAGES][SHADER_MAX_VERTEXES];
-+		int v;
-+		for ( i = 0; i < n; i++ )
-+			for ( v = 0; v < input->numVertexes; v++ ) {
-+				tc4[i][v][0] = clTc[i][0][v][0]; tc4[i][v][1] = clTc[i][0][v][1];
-+				tc4[i][v][2] = clTc[i][1][v][0]; tc4[i][v][3] = clTc[i][1][v][1];
-+			}
-+
-+		GL_State( stage0bits );
-+		for ( i = 0; i < n; i++ ) {
-+			pStage = tess.xstages[i];
-+			R_ClBindUnit( 2 * i, R_ClAnimatedImage( &pStage->bundle[0] ) );
-+			R_ClBindUnit( 2 * i + 1, pStage->bundle[1].image[0] ? R_ClAnimatedImage( &pStage->bundle[1] ) : R_ClAnimatedImage( &pStage->bundle[0] ) );
++		R_ClBindUnit( 2 * i, R_ClAnimatedImage( &pStage->bundle[0] ) );
++		if ( pStage->bundle[1].image[0] )
++			R_ClBindUnit( 2 * i + 1, R_ClAnimatedImage( &pStage->bundle[1] ) );
++		if ( !( key.key[i] & CL_WHITE ) ) {
 +			cl_EnableVertexAttribArray( 1 + 2 * i );
 +			cl_VertexAttribPointer( 1 + 2 * i, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, clColors[i] );
-+			cl_EnableVertexAttribArray( 2 + 2 * i );
-+			cl_VertexAttribPointer( 2 + 2 * i, 4, GL_FLOAT, GL_FALSE, 0, tc4[i] );
 +		}
-+		cl_UseProgram( cp->prog );
-+		r_pixKind = 0;
-+		R_DrawElements( input->numIndexes, input->indexes );
-+		cl_UseProgram( 0 );
-+		for ( i = 0; i < n; i++ ) {
++		cl_EnableVertexAttribArray( 2 + 2 * i );
++		cl_VertexAttribPointer( 2 + 2 * i, pStage->bundle[1].image[0] ? 4 : 2, GL_FLOAT, GL_FALSE, 0, clTc[i] );
++	}
++	cl_UseProgram( cp->prog );
++	r_pixKind = 0;
++	R_DrawElements( input->numIndexes, input->indexes );
++	cl_UseProgram( 0 );
++	for ( i = 0; i < n; i++ ) {
++		if ( !( key.key[i] & CL_WHITE ) )
 +			cl_DisableVertexAttribArray( 1 + 2 * i );
-+			cl_DisableVertexAttribArray( 2 + 2 * i );
-+		}
++		cl_DisableVertexAttribArray( 2 + 2 * i );
 +	}
 +
 +	// restore the renderer's texture-unit cache: units 0/1 were rebound behind
@@ -776,7 +1822,7 @@ index 9d1fdc8..8408709 100644
  /*
  ** RB_IterateStagesGeneric
  */
-@@ -929,6 +1438,9 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+@@ -929,6 +1513,9 @@
  {
  	int stage;
  
@@ -786,7 +1832,7 @@ index 9d1fdc8..8408709 100644
  	for ( stage = 0; stage < MAX_SHADER_STAGES; stage++ )
  	{
  		shaderStage_t *pStage = tess.xstages[stage];
-@@ -940,6 +1452,7 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
+@@ -940,6 +1527,7 @@
  
  		ComputeColors( pStage );
  		ComputeTexCoords( pStage );
@@ -794,7 +1840,7 @@ index 9d1fdc8..8408709 100644
  
  		if ( !setArraysOnce )
  		{
-@@ -1103,6 +1616,7 @@ void RB_StageIteratorGeneric( void )
+@@ -1103,6 +1691,7 @@
  */
  void RB_StageIteratorVertexLitTexture( void )
  {
@@ -802,7 +1848,7 @@ index 9d1fdc8..8408709 100644
  	shaderCommands_t *input;
  	shader_t		*shader;
  
-@@ -1179,6 +1693,7 @@ void RB_StageIteratorVertexLitTexture( void )
+@@ -1179,6 +1768,7 @@
  //define	REPLACE_MODE
  
  void RB_StageIteratorLightmappedMultitexture( void ) {
@@ -810,11 +1856,245 @@ index 9d1fdc8..8408709 100644
  	shaderCommands_t *input;
  	shader_t		*shader;
  
-diff --git a/code/renderergl1/tr_shader.c b/code/renderergl1/tr_shader.c
-index 109a0ed..669d50e 100644
+--- a/code/renderergl1/tr_shade_calc.c
++++ b/code/renderergl1/tr_shade_calc.c
+@@ -22,6 +22,7 @@
+ // tr_shade_calc.c
+ 
+ #include "tr_local.h"
++#include "tr_neon.h"
+ 
+ 
+ #define	WAVEVALUE( table, base, amplitude, phase, freq )  ((base) + table[ ( (int64_t) ( ( (phase) + tess.shaderTime * (freq) ) * FUNCTABLE_SIZE ) ) & FUNCTABLE_MASK ] * (amplitude))
+@@ -603,10 +604,15 @@
+ 
+ 	c = * ( int * ) backEnd.currentEntity->e.shaderRGBA;
+ 
++#ifdef R_NEON
++	(void)i;
++	N_FillColors( pColors, tess.numVertexes, c );
++#else
+ 	for ( i = 0; i < tess.numVertexes; i++, pColors++ )
+ 	{
+ 		*pColors = c;
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -629,10 +635,15 @@
+ 
+ 	c = * ( int * ) invModulate;
+ 
++#ifdef R_NEON
++	(void)i;
++	N_FillColors( pColors, tess.numVertexes, c );
++#else
+ 	for ( i = 0; i < tess.numVertexes; i++, pColors++ )
+ 	{
+ 		*pColors = c;
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -645,12 +656,17 @@
+ 	if ( !backEnd.currentEntity )
+ 		return;
+ 
++#ifdef R_NEON
++	(void)i;
++	N_FillAlpha( dstColors, tess.numVertexes, backEnd.currentEntity->e.shaderRGBA[3] );
++#else
+ 	dstColors += 3;
+ 
+ 	for ( i = 0; i < tess.numVertexes; i++, dstColors += 4 )
+ 	{
+ 		*dstColors = backEnd.currentEntity->e.shaderRGBA[3];
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -663,12 +679,17 @@
+ 	if ( !backEnd.currentEntity )
+ 		return;
+ 
++#ifdef R_NEON
++	(void)i;
++	N_FillAlpha( dstColors, tess.numVertexes, 0xff - backEnd.currentEntity->e.shaderRGBA[3] );
++#else
+ 	dstColors += 3;
+ 
+ 	for ( i = 0; i < tess.numVertexes; i++, dstColors += 4 )
+ 	{
+ 		*dstColors = 0xff - backEnd.currentEntity->e.shaderRGBA[3];
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -701,9 +722,14 @@
+ 	color[3] = 255;
+ 	v = *(int *)color;
+ 	
++#ifdef R_NEON
++	(void)i;
++	N_FillColors( colors, tess.numVertexes, v );
++#else
+ 	for ( i = 0; i < tess.numVertexes; i++, colors++ ) {
+ 		*colors = v;
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -719,10 +745,15 @@
+ 
+ 	v = 255 * glow;
+ 
++#ifdef R_NEON
++	(void)i;
++	N_FillAlpha( dstColors, tess.numVertexes, v );
++#else
+ 	for ( i = 0; i < tess.numVertexes; i++, dstColors += 4 )
+ 	{
+ 		dstColors[3] = v;
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -887,6 +918,9 @@
+ */
+ void RB_CalcEnvironmentTexCoords( float *st ) 
+ {
++#ifdef R_NEON
++	N_EnvTexCoords( st, tess.xyz[0], tess.normal[0], tess.numVertexes, backEnd.or.viewOrigin );
++#else
+ 	int			i;
+ 	float		*v, *normal;
+ 	vec3_t		viewer, reflected;
+@@ -909,6 +943,7 @@
+ 		st[0] = 0.5 + reflected[1] * 0.5;
+ 		st[1] = 0.5 - reflected[2] * 0.5;
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -916,6 +951,9 @@
+ */
+ void RB_CalcTurbulentTexCoords( const waveForm_t *wf, float *st )
+ {
++#ifdef R_NEON
++	N_TurbTexCoords( st, tess.xyz[0], tess.numVertexes, wf->phase + tess.shaderTime * wf->frequency, wf->amplitude, tr.sinTable );
++#else
+ 	int i;
+ 	double now;
+ 
+@@ -929,6 +967,7 @@
+ 		st[0] = s + tr.sinTable[ ( ( int64_t ) ( ( ( tess.xyz[i][0] + tess.xyz[i][2] )* 1.0/128 * 0.125 + now ) * FUNCTABLE_SIZE ) ) & ( FUNCTABLE_MASK ) ] * wf->amplitude;
+ 		st[1] = t + tr.sinTable[ ( ( int64_t ) ( ( tess.xyz[i][1] * 1.0/128 * 0.125 + now ) * FUNCTABLE_SIZE ) ) & ( FUNCTABLE_MASK ) ] * wf->amplitude;
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -936,6 +975,9 @@
+ */
+ void RB_CalcScaleTexCoords( const float scale[2], float *st )
+ {
++#ifdef R_NEON
++	N_ScaleTexCoords( st, tess.numVertexes, scale );
++#else
+ 	int i;
+ 
+ 	for ( i = 0; i < tess.numVertexes; i++, st += 2 )
+@@ -943,6 +985,7 @@
+ 		st[0] *= scale[0];
+ 		st[1] *= scale[1];
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -962,11 +1005,16 @@
+ 	adjustedScrollS = adjustedScrollS - floor( adjustedScrollS );
+ 	adjustedScrollT = adjustedScrollT - floor( adjustedScrollT );
+ 
++#ifdef R_NEON
++	(void)i;
++	N_ScrollTexCoords( st, tess.numVertexes, adjustedScrollS, adjustedScrollT );
++#else
+ 	for ( i = 0; i < tess.numVertexes; i++, st += 2 )
+ 	{
+ 		st[0] += adjustedScrollS;
+ 		st[1] += adjustedScrollT;
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -974,6 +1022,9 @@
+ */
+ void RB_CalcTransformTexCoords( const texModInfo_t *tmi, float *st  )
+ {
++#ifdef R_NEON
++	N_TransformTexCoords( st, tess.numVertexes, tmi->matrix, tmi->translate );
++#else
+ 	int i;
+ 
+ 	for ( i = 0; i < tess.numVertexes; i++, st += 2 )
+@@ -984,6 +1035,7 @@
+ 		st[0] = s * tmi->matrix[0][0] + t * tmi->matrix[1][0] + tmi->translate[0];
+ 		st[1] = s * tmi->matrix[0][1] + t * tmi->matrix[1][1] + tmi->translate[1];
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -1023,6 +1075,9 @@
+ vec3_t lightOrigin = { -960, 1980, 96 };		// FIXME: track dynamically
+ 
+ void RB_CalcSpecularAlpha( unsigned char *alphas ) {
++#ifdef R_NEON
++	N_SpecularAlpha( alphas, tess.xyz[0], tess.normal[0], tess.numVertexes, lightOrigin, backEnd.or.viewOrigin );
++#else
+ 	int			i;
+ 	float		*v, *normal;
+ 	vec3_t		viewer,  reflected;
+@@ -1072,6 +1127,7 @@
+ 
+ 		*alphas = b;
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -1081,6 +1137,11 @@
+ */
+ static void RB_CalcDiffuseColor_scalar( unsigned char *colors )
+ {
++#ifdef R_NEON
++	trRefEntity_t	*ent = backEnd.currentEntity;
++
++	N_DiffuseColor( colors, tess.normal[0], tess.numVertexes, ent->lightDir, ent->ambientLight, ent->directedLight, ent->ambientLightInt );
++#else
+ 	int				i, j;
+ 	float			*v, *normal;
+ 	float			incoming;
+@@ -1126,6 +1187,7 @@
+ 
+ 		colors[i*4+3] = 255;
+ 	}
++#endif
+ }
+ 
+ void RB_CalcDiffuseColor( unsigned char *colors )
 --- a/code/renderergl1/tr_shader.c
 +++ b/code/renderergl1/tr_shader.c
-@@ -2213,6 +2213,14 @@ static shader_t *FinishShader( void ) {
+@@ -2213,6 +2213,14 @@
  	//
  	if ( shader.isSky ) {
  		shader.sort = SS_ENVIRONMENT;
@@ -829,11 +2109,9 @@ index 109a0ed..669d50e 100644
  	}
  
  	//
-diff --git a/code/renderergl1/tr_sky.c b/code/renderergl1/tr_sky.c
-index 304d01e..4ab94c5 100644
 --- a/code/renderergl1/tr_sky.c
 +++ b/code/renderergl1/tr_sky.c
-@@ -373,6 +373,9 @@ static int	sky_texorder[6] = {0,2,1,3,4,5};
+@@ -373,6 +373,9 @@
  static vec3_t	s_skyPoints[SKY_SUBDIVISIONS+1][SKY_SUBDIVISIONS+1];
  static float	s_skyTexCoords[SKY_SUBDIVISIONS+1][SKY_SUBDIVISIONS+1][2];
  
@@ -843,7 +2121,7 @@ index 304d01e..4ab94c5 100644
  static void DrawSkySide( struct image_s *image, const int mins[2], const int maxs[2] )
  {
  	int s, t;
-@@ -381,6 +384,7 @@ static void DrawSkySide( struct image_s *image, const int mins[2], const int max
+@@ -381,6 +384,7 @@
  
  	for ( t = mins[1]+HALF_SKY_SUBDIVISIONS; t < maxs[1]+HALF_SKY_SUBDIVISIONS; t++ )
  	{
@@ -851,7 +2129,7 @@ index 304d01e..4ab94c5 100644
  		qglBegin( GL_TRIANGLE_STRIP );
  
  		for ( s = mins[0]+HALF_SKY_SUBDIVISIONS; s <= maxs[0]+HALF_SKY_SUBDIVISIONS; s++ )
-@@ -393,6 +397,7 @@ static void DrawSkySide( struct image_s *image, const int mins[2], const int max
+@@ -393,6 +397,7 @@
  		}
  
  		qglEnd();
@@ -859,11 +2137,131 @@ index 304d01e..4ab94c5 100644
  	}
  }
  
-diff --git a/code/sdl/sdl_glimp.c b/code/sdl/sdl_glimp.c
-index d5c38f6..03423e9 100644
+--- a/code/renderergl1/tr_surface.c
++++ b/code/renderergl1/tr_surface.c
+@@ -21,6 +21,7 @@
+ */
+ // tr_surf.c
+ #include "tr_local.h"
++#include "tr_neon.h"
+ 
+ /*
+ 
+@@ -609,6 +610,27 @@
+ /*
+ ** LerpMeshVertexes
+ */
++#ifdef R_NEON
++static latLng_t latLng;
++
++void R_InitLatLng( void )
++{
++	N_InitLatLng( &latLng, tr.sinTable );
++}
++
++static void LerpMeshVertexes_neon(md3Surface_t *surf, float backlerp)
++{
++	const int16_t	*verts = (const int16_t *)((byte *)surf + surf->ofsXyzNormals);
++	const int16_t	*cur = verts + backEnd.currentEntity->e.frame * surf->numVerts * 4;
++	const int16_t	*old = backlerp == 0 ? NULL : verts + backEnd.currentEntity->e.oldframe * surf->numVerts * 4;
++	float			newXyzScale = MD3_XYZ_SCALE * (1.0 - backlerp);
++	float			oldXyzScale = MD3_XYZ_SCALE * backlerp;
++	float			newNormalScale = 1.0 - backlerp;
++
++	N_LerpMesh( &latLng, cur, old, tess.xyz[tess.numVertexes], tess.normal[tess.numVertexes], surf->numVerts,
++		newXyzScale, oldXyzScale, newNormalScale, backlerp );
++}
++#else
+ static void LerpMeshVertexes_scalar(md3Surface_t *surf, float backlerp)
+ {
+ 	short	*oldXyz, *newXyz, *oldNormals, *newNormals;
+@@ -706,6 +728,7 @@
+     	VectorArrayNormalize((vec4_t *)tess.normal[tess.numVertexes], numVerts);
+    	}
+ }
++#endif
+ 
+ static void LerpMeshVertexes(md3Surface_t *surf, float backlerp)
+ {
+@@ -716,7 +739,11 @@
+ 		return;
+ 	}
+ #endif // idppc_altivec
++#ifdef R_NEON
++	LerpMeshVertexes_neon( surf, backlerp );
++#else
+ 	LerpMeshVertexes_scalar( surf, backlerp );
++#endif
+ }
+ 
+ 
+@@ -748,19 +775,28 @@
+ 	indexes = surface->numTriangles * 3;
+ 	Bob = tess.numIndexes;
+ 	Doug = tess.numVertexes;
++#ifdef R_NEON
++	N_AddIndexes( tess.indexes + Bob, (uint32_t *)triangles, indexes, Doug );
++#else
+ 	for (j = 0 ; j < indexes ; j++) {
+ 		tess.indexes[Bob + j] = Doug + triangles[j];
+ 	}
++#endif
+ 	tess.numIndexes += indexes;
+ 
+ 	texCoords = (float *) ((byte *)surface + surface->ofsSt);
+ 
+ 	numVerts = surface->numVerts;
++#ifdef R_NEON
++	(void)j;
++	N_SpreadTexCoords( tess.texCoords[Doug][0], texCoords, numVerts );
++#else
+ 	for ( j = 0; j < numVerts; j++ ) {
+ 		tess.texCoords[Doug + j][0][0] = texCoords[j*2+0];
+ 		tess.texCoords[Doug + j][0][1] = texCoords[j*2+1];
+ 		// FIXME: fill in lightmapST for completeness?
+ 	}
++#endif
+ 
+ 	tess.numVertexes += surface->numVerts;
+ 
+@@ -792,9 +828,13 @@
+ 
+ 	Bob = tess.numVertexes;
+ 	tessIndexes = tess.indexes + tess.numIndexes;
++#ifdef R_NEON
++	N_AddIndexes( tessIndexes, indices, surf->numIndices, Bob );
++#else
+ 	for ( i = surf->numIndices-1 ; i >= 0  ; i-- ) {
+ 		tessIndexes[i] = indices[i] + Bob;
+ 	}
++#endif
+ 
+ 	tess.numIndexes += surf->numIndices;
+ 
+@@ -807,6 +847,12 @@
+ 		}
+ 	}
+ 
++#ifdef R_NEON
++	v = surf->points[0];
++	ndx = tess.numVertexes;
++	N_FaceVertexes( v, numPoints, tess.xyz[ndx], tess.texCoords[ndx][0], (uint32_t *)tess.vertexColors[ndx],
++		&tess.vertexDlightBits[ndx], dlightBits );
++#else
+ 	for ( i = 0, v = surf->points[0], ndx = tess.numVertexes; i < numPoints; i++, v += VERTEXSIZE, ndx++ ) {
+ 		VectorCopy( v, tess.xyz[ndx]);
+ 		tess.texCoords[ndx][0][0] = v[3];
+@@ -816,6 +862,7 @@
+ 		* ( unsigned int * ) &tess.vertexColors[ndx] = * ( unsigned int * ) &v[7];
+ 		tess.vertexDlightBits[ndx] = dlightBits;
+ 	}
++#endif
+ 
+ 
+ 	tess.numVertexes += surf->numPoints;
 --- a/code/sdl/sdl_glimp.c
 +++ b/code/sdl/sdl_glimp.c
-@@ -86,8 +86,18 @@ QGL_EXT_direct_state_access_PROCS;
+@@ -86,8 +86,18 @@
  GLimp_Shutdown
  ===============
  */
@@ -882,7 +2280,7 @@ index d5c38f6..03423e9 100644
  	ri.IN_Shutdown();
  
  	SDL_QuitSubSystem( SDL_INIT_VIDEO );
-@@ -1182,14 +1192,539 @@ GLimp_EndFrame
+@@ -1182,14 +1192,576 @@
  Responsible for doing a swapbuffers
  ===============
  */
@@ -1284,13 +2682,50 @@ index d5c38f6..03423e9 100644
 +	}
 +}
 +
++#if defined(__aarch64__) && !defined(__AARCH64EB__)
++#include <arm_neon.h>
++
++// 16 pixels, same integer math as the scalar loop. U and V are computed with all
++// factors halved (they are all even), so that the sums fit in 16 bits
++static inline void GLimp_UvcConvert16( const byte *s, byte *d )
++{
++	uint8x16x4_t p = vld4q_u8( s );
++	uint8x8_t k66 = vdup_n_u8( 66 ), k129 = vdup_n_u8( 129 ), k25 = vdup_n_u8( 25 );
++	uint16x8_t lo = vmull_u8( vget_low_u8( p.val[0] ), k66 );
++	uint16x8_t hi = vmull_high_u8( p.val[0], vcombine_u8( k66, k66 ) );
++	int16x8_t r = vreinterpretq_s16_u16( vpaddlq_u8( p.val[0] ) );
++	int16x8_t g = vreinterpretq_s16_u16( vpaddlq_u8( p.val[1] ) );
++	int16x8_t b = vreinterpretq_s16_u16( vpaddlq_u8( p.val[2] ) );
++	int16x8_t u = vmulq_n_s16( b, 56 ), v = vmulq_n_s16( r, 56 );
++	uint8x16x2_t o;
++
++	lo = vmlal_u8( lo, vget_low_u8( p.val[1] ), k129 );
++	hi = vmlal_high_u8( hi, p.val[1], vcombine_u8( k129, k129 ) );
++	u = vmlsq_n_s16( u, r, 19 );
++	v = vmlsq_n_s16( v, g, 47 );
++	lo = vmlal_u8( lo, vget_low_u8( p.val[2] ), k25 );
++	hi = vmlal_high_u8( hi, p.val[2], vcombine_u8( k25, k25 ) );
++	u = vmlsq_n_s16( u, g, 37 );
++	v = vmlsq_n_s16( v, b, 9 );
++	o.val[0] = vaddq_u8( vrshrn_high_n_u16( vrshrn_n_u16( lo, 8 ), hi, 8 ), vdupq_n_u8( 16 ) );
++	o.val[1] = veorq_u8( vreinterpretq_u8_s8( vcombine_s8( vrshrn_n_s16( u, 8 ), vrshrn_n_s16( v, 8 ) ) ), vdupq_n_u8( 128 ) );
++	o.val[1] = vzip1q_u8( o.val[1], vextq_u8( o.val[1], o.val[1], 8 ) );
++	vst2q_u8( d, o );
++}
++#endif
++
 +static void GLimp_UvcConvert( const byte *rgba, int stride, byte *yuyv, int w, int h )
 +{
 +	int x, y;
 +	for ( y = 0; y < h; y++ ) {
 +		const byte *s = rgba + ( h - 1 - y ) * stride;	// GL is bottom-up
 +		byte *d = yuyv + y * w * 2;
-+		for ( x = 0; x < w; x += 2, s += 8, d += 4 ) {
++		x = 0;
++#if defined(__aarch64__) && !defined(__AARCH64EB__)
++		for ( ; x + 16 <= w; x += 16, s += 64, d += 32 )
++			GLimp_UvcConvert16( s, d );
++#endif
++		for ( ; x < w; x += 2, s += 8, d += 4 ) {
 +			int r0 = s[0], g0 = s[1], b0 = s[2], r1 = s[4], g1 = s[5], b1 = s[6];
 +			int r = r0 + r1, g = g0 + g1, b = b0 + b1;
 +			d[0] = (byte)( ( ( 66 * r0 + 129 * g0 + 25 * b0 + 128 ) >> 8 ) + 16 );
@@ -1325,7 +2760,7 @@ index d5c38f6..03423e9 100644
 +		if ( src ) {
 +			seq = __atomic_load_n( &uvcShm->seq, __ATOMIC_RELAXED ) + 1;
 +			if ( r_uvcDump && r_uvcDump->integer == ++uvcDumpCount ) {	// LinHT: exact A/B image checks
-+				FILE *f = fopen( va( "/root/q3/frame_%d.rgba", uvcDumpCount ), "wb" );
++				FILE *f = fopen( va( "/home/q3/frame_%d.rgba", uvcDumpCount ), "wb" );
 +				if ( f ) {
 +					int y;
 +					int st = uvcMode == 4 ? (int)uvcMemStride : uvcW * 4;
@@ -1422,11 +2857,9 @@ index d5c38f6..03423e9 100644
  	if( r_fullscreen->modified )
  	{
  		int         fullscreen;
-diff --git a/code/sdl/sdl_input.c b/code/sdl/sdl_input.c
-index dcc6bc5..38a8bc5 100644
 --- a/code/sdl/sdl_input.c
 +++ b/code/sdl/sdl_input.c
-@@ -1027,6 +1027,143 @@ static void IN_JoyMove( void )
+@@ -1027,6 +1027,143 @@
  IN_ProcessEvents
  ===============
  */
@@ -1570,7 +3003,7 @@ index dcc6bc5..38a8bc5 100644
  static void IN_ProcessEvents( void )
  {
  	SDL_Event e;
-@@ -1267,6 +1404,7 @@ void IN_Frame( void )
+@@ -1267,6 +1404,7 @@
  		IN_ActivateMouse( cls.glconfig.isFullscreen );
  
  	IN_ProcessEvents( );
@@ -1578,7 +3011,7 @@ index dcc6bc5..38a8bc5 100644
  
  	// Set event time for next frame to earliest possible time an event could happen
  	in_eventTime = Sys_Milliseconds( );
-@@ -1321,6 +1459,7 @@ void IN_Init( void *windowData )
+@@ -1321,6 +1459,7 @@
  	Cvar_SetValue( "com_minimized", appState & SDL_WINDOW_MINIMIZED );
  
  	IN_InitJoystick( );
@@ -1586,7 +3019,7 @@ index dcc6bc5..38a8bc5 100644
  	Com_DPrintf( "------------------------------------\n" );
  }
  
-@@ -1337,6 +1476,7 @@ void IN_Shutdown( void )
+@@ -1337,6 +1476,7 @@
  	mouseAvailable = qfalse;
  
  	IN_ShutdownJoystick( );

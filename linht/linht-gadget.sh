@@ -144,7 +144,7 @@ do_up() {
 	# f_uvc keeps the whole gadget deactivated (no pull-up, invisible to the
 	# host) until userspace opens the UVC video node. Start the streamer now.
 	systemctl reset-failed linht-uvc 2>/dev/null
-	systemd-run --unit=linht-uvc --collect -p Restart=on-failure /root/q3/bin/linht-uvc -W $W -H $H -f $FPS >> $LOG 2>&1
+	systemd-run --unit=linht-uvc --collect -p Restart=on-failure /home/q3/bin/linht-uvc -W $W -H $H -f $FPS >> $LOG 2>&1
 	sleep 1
 	log "up: linht-uvc $(systemctl is-active linht-uvc), udc state $(cat /sys/class/udc/$UDC/state)"
 	# Unbinding the built-in g_ether may leave the pull-up on, so the host never
