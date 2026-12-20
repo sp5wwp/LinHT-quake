@@ -4,7 +4,7 @@
  *  - captures keyboard/mouse and sends them to ioquake3 on the LinHT (UDP)
  *
  * usage: linht-view [-d /dev/videoN] [-t target-addr] [-p port] [-s scale]
- *   -t default: fe80::c8c7:52ff:fe79:9099%<iface of the LinHT NCM link>
+ *   -t default: 10.17.17.17, the LinHT on its USB network
  *
  * Click into the window to grab the mouse; Right Ctrl releases it.
  * Esc and all other keys go to the game while the window has focus.
@@ -365,24 +365,10 @@ static int self_test(SDL_Window *win, const char *in, const char *out, int scale
 
 static int default_target(char *out, size_t n)
 {
-	/* the LinHT NCM link is the interface whose MAC is HOST_MAC in linht-gadget.sh */
-	DIR *d = opendir("/sys/class/net");
-	struct dirent *e;
-	if (!d) return -1;
-	while ((e = readdir(d))) {
-		char p[300], mac[32] = "";
-		FILE *f;
-		snprintf(p, sizeof(p), "/sys/class/net/%s/address", e->d_name);
-		if (!(f = fopen(p, "r"))) continue;
-		if (fgets(mac, sizeof(mac), f) && !strncmp(mac, "c6:42:e3:9c:4f:9b", 17)) {
-			fclose(f); closedir(d);
-			snprintf(out, n, "fe80::c8c7:52ff:fe79:9099%%%s", e->d_name);
-			return 0;
-		}
-		fclose(f);
-	}
-	closedir(d);
-	return -1;
+	/* the fixed address of the LinHT on its USB network, with g_ether and with
+	 * the NCM gadget of newer images. ioquake3 listens on IPv6 with IPv4 mapped */
+	snprintf(out, n, "10.17.17.17");
+	return 0;
 }
 
 static int net_open(const char *host, const char *port)
