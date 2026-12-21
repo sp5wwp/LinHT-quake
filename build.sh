@@ -30,17 +30,17 @@ cmake --build $B/ioq3
 cp $B/ioq3/Release/ioquake3 $B/ioq3/Release/renderer_opengl1.so $B/ioq3/Release/renderer_opengl2.so $O/a55/
 
 # Mesa: llvmpipe only, EGL via glvnd
-[ -f $B/mesa-a55/build.ninja ] || { PKG_CONFIG_SYSROOT_DIR=/w/cache/sysroot meson setup $B/mesa-a55 mesa \
-	--cross-file /w/build/cross-arm64.ini --prefix=/usr --libdir=lib --buildtype=release -Db_ndebug=true -Db_pgo=use \
+[ -f $B/mesa-lto/build.ninja ] || { PKG_CONFIG_SYSROOT_DIR=/w/cache/sysroot meson setup $B/mesa-lto mesa \
+	--cross-file /w/build/cross-arm64.ini --prefix=/usr --libdir=lib --buildtype=release -Db_ndebug=true -Db_pgo=use -Db_lto=true \
 	-Dgallium-drivers=llvmpipe -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=enabled -Dglvnd=enabled \
 	-Dgbm=disabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dllvm=enabled -Dshared-llvm=enabled \
 	-Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dzstd=enabled -Dexpat=enabled \
 	-Dgallium-va=disabled -Dvideo-codecs= -Dgallium-rusticl=false -Dmicrosoft-clc=disabled -Dteflon=false \
 	-Dbuild-tests=false -Dtools= >/dev/null
 	# what the benchmark demo runs, recorded on the LinHT with -Db_pgo=generate
-	python3 -c "import tarfile; tarfile.open(\"/w/build/mesa-profile.tar.xz\").extractall(\"$B/mesa-a55\")"; }
-ninja -C $B/mesa-a55
-DESTDIR=$B/mesa-inst meson install -C $B/mesa-a55 --quiet
+	python3 -c "import tarfile; tarfile.open(\"/w/build/mesa-profile.tar.xz\").extractall(\"$B/mesa-lto\")"; }
+ninja -C $B/mesa-lto
+DESTDIR=$B/mesa-inst meson install -C $B/mesa-lto --quiet
 cp -a $B/mesa-inst/usr/lib/libgallium-*.so $B/mesa-inst/usr/lib/libEGL_mesa.so.0* $O/mesa-neon/lib/
 printf "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\"/home/q3/mesa-neon/lib/libEGL_mesa.so.0\"}}\n" > $O/mesa-neon/50_mesa.json
 
