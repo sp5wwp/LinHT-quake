@@ -3,7 +3,8 @@
  *  - shows the LinHT UVC gadget stream (YUYV) from /dev/videoN
  *  - captures keyboard/mouse and sends them to ioquake3 on the LinHT (UDP)
  *
- * usage: linht-view [-d /dev/videoN] [-t target-addr] [-p port] [-s scale]
+ * usage: linht-view [-d /dev/videoN | -n addr] [-t target-addr] [-p port] [-s scale]
+ *   -n: the pictures over TCP from linht-video on the LinHT, not from the webcam
  *   -t default: 10.17.17.17, the LinHT on its USB network
  *
  * Click into the window to grab the mouse; Right Ctrl releases it.
@@ -117,9 +118,52 @@ static void yuyv_to_rgba(const uint8_t *s, uint8_t *d, int n)
 	}
 }
 
+/* ---- video over TCP (linht-video) ---- */
+
+static int over_net;
+static uint8_t *nbuf;
+static size_t nfill;
+
+static int vnet_open(const char *host)
+{
+	struct addrinfo hints = {0}, *ai;
+	uint32_t h[3];
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host, "27962", &hints, &ai)) { fprintf(stderr, "linht-view: %s?\n", host); return -1; }
+	vfd = socket(ai->ai_family, SOCK_STREAM, 0);
+	if (vfd < 0 || connect(vfd, ai->ai_addr, ai->ai_addrlen) < 0) { perror("linht-video on the LinHT"); return -1; }
+	freeaddrinfo(ai);
+	/* the first header has the size, the frame after it follows below */
+	if (recv(vfd, h, sizeof(h), MSG_WAITALL) != sizeof(h) || memcmp(h, "QVID", 4) || h[1] < 16 || h[1] > 1024 ||
+	    h[2] < 16 || h[2] > 768) { fprintf(stderr, "linht-view: no picture from %s\n", host); return -1; }
+	W = h[1]; H = h[2];
+	if (!(nbuf = malloc(12 + (size_t)W * H * 2))) return -1;
+	memcpy(nbuf, h, 12); nfill = 12;
+	over_net = 1;
+	fprintf(stderr, "linht-view: %s %dx%d YUYV over the network\n", host, W, H);
+	return 0;
+}
+
+static int vnet_poll(void)
+{
+	size_t all = 12 + (size_t)W * H * 2;
+	int got = 0;
+	for (;;) {
+		ssize_t r = recv(vfd, nbuf + nfill, all - nfill, MSG_DONTWAIT);
+		if (r < 0) return got;
+		if (r == 0) { fprintf(stderr, "linht-view: the LinHT closed the video\n"); return -1; }
+		nfill += (size_t)r;
+		if (nfill < all) continue;
+		if (memcmp(nbuf, "QVID", 4)) { fprintf(stderr, "linht-view: bad video data\n"); return -1; }
+		yuyv_to_rgba(nbuf + 12, rgba, W * H);
+		nfill = 0; got = 1;
+	}
+}
+
 /* newest frame wins: drain the queue, convert the last one */
 static int cam_poll(void)
 {
+	if (over_net) return vnet_poll();
 	struct v4l2_buffer b, last;
 	int got = 0;
 	for (;;) {
@@ -394,28 +438,29 @@ static void send_ev(int type, int down, int a, int b, unsigned mod)
 
 int main(int argc, char **argv)
 {
-	char dev[280] = "", target[128] = "", port[16];
+	char dev[280] = "", target[128] = "", port[16], vhost[128] = "";
 	int o, scale = 3, grabbed = 0, quit = 0;
 	SDL_Window *win; SDL_GLContext glc;
 	char title[160];
 
 	snprintf(port, sizeof(port), "%d", LINHT_INPUT_PORT);
 	char test_in[256] = "", test_out[256] = "";
-	while ((o = getopt(argc, argv, "d:t:p:s:F:T:O:")) != -1)
+	while ((o = getopt(argc, argv, "d:n:t:p:s:F:T:O:")) != -1)
 		switch (o) {
 		case 'd': snprintf(dev, sizeof(dev), "%s", optarg); break;
+		case 'n': snprintf(vhost, sizeof(vhost), "%s", optarg); break;
 		case 't': snprintf(target, sizeof(target), "%s", optarg); break;
 		case 'p': snprintf(port, sizeof(port), "%s", optarg); break;
 		case 's': scale = atoi(optarg); break;
 		case 'F': filter_mode = atoi(optarg) & 3; break;
 		case 'T': snprintf(test_in, sizeof(test_in), "%s", optarg); W = 320; H = 240; break;
 		case 'O': snprintf(test_out, sizeof(test_out), "%s", optarg); break;
-		default: fprintf(stderr, "usage: %s [-d /dev/videoN] [-t addr] [-p port] [-s scale] [-F 0..3 filter]\n", argv[0]); return 2;
+		default: fprintf(stderr, "usage: %s [-d /dev/videoN | -n addr] [-t addr] [-p port] [-s scale] [-F 0..3 filter]\n", argv[0]); return 2;
 		}
 	if (!test_in[0]) {
-		if (!dev[0] && find_linht_cam(dev, sizeof(dev)) < 0) { fprintf(stderr, "LinHT camera not found (use -d)\n"); return 1; }
+		if (!vhost[0] && !dev[0] && find_linht_cam(dev, sizeof(dev)) < 0) { fprintf(stderr, "LinHT camera not found (use -d)\n"); return 1; }
 		if (!target[0] && default_target(target, sizeof(target)) < 0) { fprintf(stderr, "LinHT link not found (use -t)\n"); return 1; }
-		if (cam_open(dev) < 0 || net_open(target, port) < 0) return 1;
+		if ((vhost[0] ? vnet_open(vhost) : cam_open(dev)) < 0 || net_open(target, port) < 0) return 1;
 	}
 
 	if (SDL_Init(SDL_INIT_VIDEO) < 0) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 1; }
@@ -496,7 +541,9 @@ int main(int argc, char **argv)
 				break;
 			}
 		}
-		if (cam_poll())
+		int fresh = cam_poll();
+		if (fresh < 0) break;
+		if (fresh)
 			gl_draw(win, 1);
 		snprintf(title, sizeof(title), "LinHT Q3 - %s%s%.1f [F9/F10/F11] - %s", filter_names[filter_mode],
 		         filter_mode == 3 ? " sharp " : " ", filter_mode == 3 ? sharpness : 0.0f,

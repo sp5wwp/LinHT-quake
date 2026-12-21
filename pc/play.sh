@@ -12,4 +12,9 @@ if [ -n "$SRC" ]; then
 else
 	echo "audio: LinHT Q3 source not found (gadget down?), video only"
 fi
+# the pictures over the USB network when the LinHT offers them, else from the webcam
+case " $* " in
+*" -n "* | *" -d "*) ;;
+*) python3 -c "import socket; socket.create_connection(('10.17.17.17', 27962), 2)" 2>/dev/null && set -- -n 10.17.17.17 "$@" ;;
+esac
 "$DIR/linht-view" "$@"

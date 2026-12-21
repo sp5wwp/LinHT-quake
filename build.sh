@@ -46,6 +46,7 @@ printf "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\"/home/q3/
 
 # webcam streamer + scripts
 aarch64-linux-gnu-gcc -O2 -mcpu=cortex-a55 -Wall -o $O/bin/linht-uvc linht/linht-uvc.c
+aarch64-linux-gnu-gcc -O2 -mcpu=cortex-a55 -Wall -o $O/bin/linht-video linht/linht-video.c
 cp linht/*.sh $O/bin/
 '
 cp -a cache/runtime/lib/. out/q3/mesa/lib/	# glvnd + LLVM 20 runtime for our Mesa

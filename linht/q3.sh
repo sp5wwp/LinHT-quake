@@ -1,6 +1,6 @@
 #!/bin/sh
-# q3.sh: run ioquake3/OpenArena on the LinHT, video -> UVC gadget, audio -> UAC2
-# gadget, input <- linht-view (UDP on usb0).
+# q3.sh: run ioquake3/OpenArena on the LinHT, video -> TCP on usb0 (linht-video) and
+# UVC gadget, audio -> UAC2 gadget, input <- linht-view (UDP on usb0).
 #   q3.sh start [extra ioq3 args...]   (runs as systemd unit "q3")
 #   q3.sh stop | status | log
 Q3=/home/q3
@@ -13,6 +13,7 @@ case "${1:-start}" in
 start)
 	shift
 	systemctl stop $UNIT 2>/dev/null; systemctl reset-failed $UNIT 2>/dev/null
+	systemctl -q is-active $UNIT-video || systemd-run -q --unit=$UNIT-video --collect $Q3/bin/linht-video
 	exec systemd-run --unit=$UNIT --collect -p WorkingDirectory=$Q3/a55 \
 		-E LD_LIBRARY_PATH=$MESA/lib:$Q3/mesa/lib \
 		-E __EGL_VENDOR_LIBRARY_FILENAMES=$MESA/50_mesa.json \
@@ -28,10 +29,10 @@ start)
 		+set r_finish 0 +set r_frameSync 1 +set r_uvcOut 4 \
 		+set r_textureMode GL_LINEAR_MIPMAP_NEAREST +set vm_cgame 2 +set vm_ui 2 +set vm_game 2 \
 		+set r_skyLast 1 +set r_collapse 1 \
-		+set s_sdlSpeed 48000 +set in_udpDev usb0 \
+		+set cl_motd 0 +set s_sdlSpeed 48000 +set in_udpDev usb0 \
 		"$@"
 	;;
-stop) systemctl stop $UNIT ;;
+stop) systemctl stop $UNIT $UNIT-video ;;
 status) systemctl status $UNIT --no-pager | head -5 ;;
 log) journalctl -u $UNIT --no-pager -n ${2:-40} ;;
 *) echo "usage: $0 start [args]|stop|status|log [n]"; exit 2 ;;
