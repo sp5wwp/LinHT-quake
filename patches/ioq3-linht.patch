@@ -1425,7 +1425,7 @@
  			break;
  		case TCGEN_VECTOR:
  			for ( i = 0 ; i < tess.numVertexes ; i++ ) {
-@@ -922,6 +1116,396 @@
+@@ -922,6 +1116,429 @@
  	}
  }
  
@@ -1474,6 +1474,7 @@
 +
 +typedef struct {
 +	unsigned key[CL_MAX_STAGES];	// per stage: stateBits blend/atest + mtex env
++	unsigned char tcFrom[CL_MAX_STAGES], colFrom[CL_MAX_STAGES];	// the stage whose identical array is used
 +	int numStages;
 +	GLuint prog;
 +	qboolean bad;
@@ -1591,17 +1592,19 @@
 +
 +	o = vs;
 +	o += sprintf( o, "#version 120\n" );
-+	for ( i = 0; i < n; i++ ) {
++	for ( i = 0; i < n; i++ ) {	// only the arrays not shared with an earlier stage
 +		const char *tc = cp->key[i] >> 24 & 0x3 ? "vec4" : "vec2";
-+		if ( !( cp->key[i] & CL_WHITE ) )
++		if ( !( cp->key[i] & CL_WHITE ) && cp->colFrom[i] == i )
 +			o += sprintf( o, "attribute vec4 a_col%d; varying vec4 v_col%d;\n", i, i );
-+		o += sprintf( o, "attribute %s a_tc%d; varying %s v_tc%d;\n", tc, i, tc, i );
++		if ( cp->tcFrom[i] == i )
++			o += sprintf( o, "attribute %s a_tc%d; varying %s v_tc%d;\n", tc, i, tc, i );
 +	}
 +	o += sprintf( o, "void main() {\n gl_Position = ftransform();\n gl_ClipVertex = gl_ModelViewMatrix * gl_Vertex;\n" );
 +	for ( i = 0; i < n; i++ ) {
-+		if ( !( cp->key[i] & CL_WHITE ) )
++		if ( !( cp->key[i] & CL_WHITE ) && cp->colFrom[i] == i )
 +			o += sprintf( o, " v_col%d = a_col%d;\n", i, i );
-+		o += sprintf( o, " v_tc%d = a_tc%d;\n", i, i );
++		if ( cp->tcFrom[i] == i )
++			o += sprintf( o, " v_tc%d = a_tc%d;\n", i, i );
 +	}
 +	o += sprintf( o, "}\n" );
 +
@@ -1609,10 +1612,12 @@
 +	o += sprintf( o, "#version 120\n" );
 +	for ( i = 0; i < n; i++ ) {
 +		unsigned env = cp->key[i] >> 24 & 0x3;
-+		o += sprintf( o, "uniform sampler2D u_t%da; varying %s v_tc%d;\n", i, env ? "vec4" : "vec2", i );
++		o += sprintf( o, "uniform sampler2D u_t%da;\n", i );
++		if ( cp->tcFrom[i] == i )
++			o += sprintf( o, "varying %s v_tc%d;\n", env ? "vec4" : "vec2", i );
 +		if ( env )
 +			o += sprintf( o, "uniform sampler2D u_t%db;\n", i );
-+		if ( !( cp->key[i] & CL_WHITE ) )
++		if ( !( cp->key[i] & CL_WHITE ) && cp->colFrom[i] == i )
 +			o += sprintf( o, "varying vec4 v_col%d;\n", i );
 +	}
 +	// colors and textures are within 0..1, pixel centers are inside of the triangle
@@ -1622,11 +1627,11 @@
 +		unsigned env = key >> 24 & 0x3;	// 0 none, 1 modulate, 2 add, 3 decal
 +		unsigned atest = key & GLS_ATEST_BITS;
 +		const char *st, *dt, *round0 = i < n - 1 ? "floor(" : "", *round1 = i < n - 1 ? " + 0.5)" : "";
-+		o += sprintf( o, " c = texture2D(u_t%da, v_tc%d.xy);\n", i, i );
++		o += sprintf( o, " c = texture2D(u_t%da, v_tc%d.xy);\n", i, cp->tcFrom[i] );
 +		if ( !( key & CL_WHITE ) )
-+			o += sprintf( o, " c *= v_col%d;\n", i );
++			o += sprintf( o, " c *= v_col%d;\n", cp->colFrom[i] );
 +		if ( env ) {
-+			o += sprintf( o, " { vec4 t = texture2D(u_t%db, v_tc%d.zw);\n", i, i );
++			o += sprintf( o, " { vec4 t = texture2D(u_t%db, v_tc%d.zw);\n", i, cp->tcFrom[i] );
 +			if ( env == 1 ) o += sprintf( o, "   c = c * t;\n" );
 +			else if ( env == 2 ) o += sprintf( o, "   c = vec4(min(c.rgb + t.rgb, 1.0), c.a * t.a);\n" );
 +			else o += sprintf( o, "   c = vec4(mix(c.rgb, t.rgb, t.a), c.a);\n" );
@@ -1773,9 +1778,34 @@
 +			Com_Memcpy( clTc[i], input->svars.texcoords[0], input->numVertexes * sizeof( vec2_t ) );
 +	}
 +
++	// stages with identical texture coordinates or colours share one attribute
++	// and varying: less coefficient setup per triangle and interpolation per
++	// pixel in llvmpipe, the same picture (r_collapse 2: one array per stage)
++	for ( i = 0; i < n; i++ ) {
++		int j, tcn = key.key[i] >> 24 & 0x3 ? 4 : 2;
++		key.tcFrom[i] = key.colFrom[i] = i;
++		if ( r_collapse->integer == 2 )
++			continue;
++		for ( j = 0; j < i; j++ )
++			if ( key.tcFrom[j] == j && ( key.key[j] >> 24 & 0x3 ? 4 : 2 ) == tcn &&
++			     !memcmp( clTc[i], clTc[j], input->numVertexes * tcn * sizeof( float ) ) ) {
++				key.tcFrom[i] = j;
++				break;
++			}
++		if ( !( key.key[i] & CL_WHITE ) )
++			for ( j = 0; j < i; j++ )
++				if ( !( key.key[j] & CL_WHITE ) && key.colFrom[j] == j &&
++				     !memcmp( clColors[i], clColors[j], input->numVertexes * sizeof( color4ub_t ) ) ) {
++					key.colFrom[i] = j;
++					break;
++				}
++	}
++
 +	key.numStages = n;
 +	for ( i = 0; i < clNumProgs; i++ )
-+		if ( clProgs[i].numStages == n && !memcmp( clProgs[i].key, key.key, sizeof( key.key ) ) ) {
++		if ( clProgs[i].numStages == n && !memcmp( clProgs[i].key, key.key, sizeof( key.key ) ) &&
++		     !memcmp( clProgs[i].tcFrom, key.tcFrom, sizeof( key.tcFrom ) ) &&
++		     !memcmp( clProgs[i].colFrom, key.colFrom, sizeof( key.colFrom ) ) ) {
 +			cp = &clProgs[i];
 +			break;
 +		}
@@ -1796,21 +1826,24 @@
 +		R_ClBindUnit( 2 * i, R_ClAnimatedImage( &pStage->bundle[0] ) );
 +		if ( pStage->bundle[1].image[0] )
 +			R_ClBindUnit( 2 * i + 1, R_ClAnimatedImage( &pStage->bundle[1] ) );
-+		if ( !( key.key[i] & CL_WHITE ) ) {
++		if ( !( key.key[i] & CL_WHITE ) && key.colFrom[i] == i ) {
 +			cl_EnableVertexAttribArray( 1 + 2 * i );
 +			cl_VertexAttribPointer( 1 + 2 * i, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, clColors[i] );
 +		}
-+		cl_EnableVertexAttribArray( 2 + 2 * i );
-+		cl_VertexAttribPointer( 2 + 2 * i, pStage->bundle[1].image[0] ? 4 : 2, GL_FLOAT, GL_FALSE, 0, clTc[i] );
++		if ( key.tcFrom[i] == i ) {
++			cl_EnableVertexAttribArray( 2 + 2 * i );
++			cl_VertexAttribPointer( 2 + 2 * i, pStage->bundle[1].image[0] ? 4 : 2, GL_FLOAT, GL_FALSE, 0, clTc[i] );
++		}
 +	}
 +	cl_UseProgram( cp->prog );
 +	r_pixKind = 0;
 +	R_DrawElements( input->numIndexes, input->indexes );
 +	cl_UseProgram( 0 );
 +	for ( i = 0; i < n; i++ ) {
-+		if ( !( key.key[i] & CL_WHITE ) )
++		if ( !( key.key[i] & CL_WHITE ) && key.colFrom[i] == i )
 +			cl_DisableVertexAttribArray( 1 + 2 * i );
-+		cl_DisableVertexAttribArray( 2 + 2 * i );
++		if ( key.tcFrom[i] == i )
++			cl_DisableVertexAttribArray( 2 + 2 * i );
 +	}
 +
 +	// restore the renderer's texture-unit cache: units 0/1 were rebound behind
@@ -1822,7 +1855,7 @@
  /*
  ** RB_IterateStagesGeneric
  */
-@@ -929,6 +1513,9 @@
+@@ -929,6 +1546,9 @@
  {
  	int stage;
  
@@ -1832,7 +1865,7 @@
  	for ( stage = 0; stage < MAX_SHADER_STAGES; stage++ )
  	{
  		shaderStage_t *pStage = tess.xstages[stage];
-@@ -940,6 +1527,7 @@
+@@ -940,6 +1560,7 @@
  
  		ComputeColors( pStage );
  		ComputeTexCoords( pStage );
@@ -1840,7 +1873,7 @@
  
  		if ( !setArraysOnce )
  		{
-@@ -1103,6 +1691,7 @@
+@@ -1103,6 +1724,7 @@
  */
  void RB_StageIteratorVertexLitTexture( void )
  {
@@ -1848,7 +1881,7 @@
  	shaderCommands_t *input;
  	shader_t		*shader;
  
-@@ -1179,6 +1768,7 @@
+@@ -1179,6 +1801,7 @@
  //define	REPLACE_MODE
  
  void RB_StageIteratorLightmappedMultitexture( void ) {
